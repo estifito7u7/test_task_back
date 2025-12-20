@@ -1,0 +1,20 @@
+from django.urls import path, include
+from rest_framework.routers import DefaultRouter
+from .views import ProjectFilesView, ReviewTaskHistoryViewSet, SaveReviewTasks, TaskReviewByProjectView, tasks_activity_over_time, tasks_priority_summary, tasks_status_summary
+
+router = DefaultRouter()
+router.register(
+    r'review-tasks/history/(?P<project_id>\d+)', 
+    ReviewTaskHistoryViewSet, 
+    basename='reviewtaskhistory'
+)
+
+urlpatterns = [
+    path('project/<int:project_id>/tasks/', TaskReviewByProjectView.as_view(), name='review-tasks-by-project'),
+    path('projects/<int:project_id>/files/', ProjectFilesView.as_view(), name='project-files'),
+    path('review-tasks/save/', SaveReviewTasks.as_view(), name='save-review-tasks'),
+    path('projects/<int:project_id>/tasks/status-summary/', tasks_status_summary),
+    path('projects/<int:project_id>/tasks/priority-summary/', tasks_priority_summary),
+    path('projects/<int:project_id>/tasks/activity-over-time/', tasks_activity_over_time),
+    path('', include(router.urls)),
+]
