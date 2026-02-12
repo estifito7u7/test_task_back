@@ -14,7 +14,7 @@ from apps.projects.models import Project
 from apps.user.models import UserAccount
 from apps.notifications.utils import send_notification
 from .models import Group, GroupInvitation
-from .serializers import GroupSerializer
+from .serializers import GroupSerializer, UserSimpleSerializer
 
 User = get_user_model()
 
@@ -52,14 +52,22 @@ class GroupViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsOwnerOrReadOnly]
 
     def get_queryset(self):
-        user = self.request.user
-        return Group.objects.filter(
-            Q(members=user) | Q(created_by=user)
-        ).distinct().select_related('created_by').prefetch_related('members')
+            user = self.request.user
+            search = self.request.query_params.get('search', '').strip()
+
+            qs = Group.objects.filter(
+                Q(members=user) | Q(created_by=user)
+            ).distinct()
+
+            if search:
+                qs = qs.filter(name__icontains=search)
+
+            return qs.select_related('created_by').prefetch_related('members').order_by('-created_at')
 
     def perform_create(self, serializer):
-        group = serializer.save(created_by=self.request.user)
-        trigger_groups_update(group)
+            # ¡Importante! SOLO save(), sin pasar created_by aquí
+            group = serializer.save()
+            trigger_groups_update(group)
 
     # EDICIÓN → AHORA SÍ EN TIEMPO REAL
     def partial_update(self, request, *args, **kwargs):
@@ -172,15 +180,14 @@ class GroupViewSet(viewsets.ModelViewSet):
             Q(user__id__in=user_projects)
         ).exclude(id=request.user.id).distinct()[:20]
 
-        data = [{
-            "id": u.id,
-            "name": f"{u.first_name} {u.last_name}".strip() or u.email.split("@")[0],
-            "email": u.email,
-            "photo": u.photo.url if u.photo else None,
-            "role": "Colaborador en proyectos"
-        } for u in collaborators]
+        serializer = UserSimpleSerializer(
+            collaborators,
+            many=True,
+            context={'request': request}
+        )
 
-        return Response(data)
+        return Response(serializer.data)
+
 
     # INVITAR MIEMBRO
     @action(detail=True, methods=['post'])

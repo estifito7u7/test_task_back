@@ -5,7 +5,7 @@ from .models import UserAccount
 class RegisterSerializer(serializers.ModelSerializer):
     re_password = serializers.CharField(write_only=True)
     password = serializers.CharField(write_only=True)
-    photo = serializers.ImageField(required=True)
+    photo = serializers.ImageField(use_url=True, read_only=True)
 
     class Meta:
         model = UserAccount
@@ -26,10 +26,20 @@ class RegisterSerializer(serializers.ModelSerializer):
         return user
 
 class UserSerializer(serializers.ModelSerializer):
+    photo = serializers.SerializerMethodField()
+
     class Meta:
         model = UserAccount
         fields = ['id', 'email', 'first_name', 'last_name', 'photo']
 
+    def get_photo(self, obj):
+        request = self.context.get('request')
+        if obj.photo and request:
+            return request.build_absolute_uri(obj.photo.url)
+        return None
+    
+
+    
 class ActivationCodeSerializer(serializers.Serializer):
     email = serializers.EmailField()
     code = serializers.CharField(max_length=6)
