@@ -2,6 +2,7 @@
 
 
 # apps/groups/views.py → VERSIÓN FINAL 100% COMPLETA Y FUNCIONANDO (NADA FALTA)
+from tokenize import group
 from django.db.models import Q
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -15,6 +16,7 @@ from apps.user.models import UserAccount
 from apps.notifications.utils import send_notification
 from .models import Group, GroupInvitation
 from .serializers import GroupSerializer, UserSimpleSerializer
+from apps.notifications.utils import broadcast_ws
 
 User = get_user_model()
 
@@ -28,11 +30,20 @@ class IsOwnerOrReadOnly(permissions.BasePermission):
 
 
 # ==================== DISPARADOR GLOBAL (TIEMPO REAL) ====================
-def trigger_groups_update(group=None):
-    cache.set("groups_update_trigger", {
-        "updated_at": timezone.now().isoformat(),
-        "group_id": group.id if group else None
-    }, timeout=10)
+def trigger_groups_update(group):
+
+    if not group:
+        return
+
+    for member in group.members.all():
+
+        broadcast_ws(
+            member.id,
+            {
+                "type": "groups_updated",
+                "group_id": group.id
+            }
+        )
 
 
 # ==================== CHECK UPDATEUPDATE (PARA POLLING) ====================
@@ -63,11 +74,10 @@ class GroupViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(name__icontains=search)
 
             return qs.select_related('created_by').prefetch_related('members').order_by('-created_at')
-
     def perform_create(self, serializer):
-            # ¡Importante! SOLO save(), sin pasar created_by aquí
-            group = serializer.save()
-            trigger_groups_update(group)
+        group = serializer.save()
+        trigger_groups_update(group)
+
 
     # EDICIÓN → AHORA SÍ EN TIEMPO REAL
     def partial_update(self, request, *args, **kwargs):
@@ -115,9 +125,19 @@ class GroupViewSet(viewsets.ModelViewSet):
                 type="warning"
             )
 
+        group_id = group.id
+        members = list(group.members.all())
+
         group.delete()
-        trigger_groups_update()
-        return Response({'message': f'Grupo "{group_name}" eliminado'}, status=200)
+
+        # enviar a todos los miembros
+        for member in members:
+
+            broadcast_ws(member.id, {
+                "type": "groups_updated"
+            })
+
+            return Response({'message': f'Grupo "{group_name}" eliminado'}, status=200)
 
     # UNIRSE POR CÓDIGO
     @action(detail=False, methods=['post'])
@@ -317,24 +337,52 @@ class GroupViewSet(viewsets.ModelViewSet):
 
         return Response({"message": "Invitación rechazada"})
 
-    # REMOVER MIEMBRO
     @action(detail=True, methods=['post'])
     def remove_member(self, request, pk=None):
+
         group = self.get_object()
+
         if group.created_by != request.user:
-            return Response({'error': 'Solo el creador puede expulsar'}, status=403)
+            return Response(
+                {'error': 'Solo el creador puede expulsar'},
+                status=403
+            )
 
         user_id = request.data.get('user_id')
+
+        if not user_id:
+            return Response(
+                {'error': 'user_id requerido'},
+                status=400
+            )
+
         try:
-            user_to_remove = UserAccount.objects.get(id=user_id)
-        except UserAccount.DoesNotExist:
-            return Response({'error': 'Usuario no encontrado'}, status=404)
+
+            user_to_remove = User.objects.get(id=user_id)
+
+        except User.DoesNotExist:
+
+            return Response(
+                {'error': 'Usuario no encontrado'},
+                status=404
+            )
 
         if user_to_remove not in group.members.all():
-            return Response({'error': 'El usuario no está en el grupo'}, status=400)
 
-        display_name = f"{user_to_remove.first_name} {user_to_remove.last_name}".strip() or user_to_remove.email.split("@")[0]
+            return Response(
+                {'error': 'El usuario no está en el grupo'},
+                status=400
+            )
+
+
+        display_name = (
+            f"{user_to_remove.first_name} {user_to_remove.last_name}".strip()
+            or user_to_remove.email.split("@")[0]
+        )
+
+
         group.members.remove(user_to_remove)
+
 
         send_notification(
             recipient=user_to_remove,
@@ -344,7 +392,9 @@ class GroupViewSet(viewsets.ModelViewSet):
             target=group
         )
 
+
         for member in group.members.all():
+
             send_notification(
                 recipient=member,
                 actor=request.user,
@@ -353,5 +403,10 @@ class GroupViewSet(viewsets.ModelViewSet):
                 target=group
             )
 
+
         trigger_groups_update(group)
-        return Response({'message': 'Miembro removido'})
+
+
+        return Response(
+            {'message': 'Miembro removido'}
+        )

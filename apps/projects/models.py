@@ -46,6 +46,7 @@ class Project(models.Model):
         blank=True
     )
     date_created = models.DateTimeField(default=datetime.now)
+    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     end_date = models.DateTimeField(null=True, blank=False)
     start_date = models.DateTimeField(null=True, blank=False)
     photo = models.FileField(upload_to=project_upload_path , null=True, blank=True)
@@ -90,8 +91,10 @@ class ArchivedProject(models.Model):
     description = models.CharField(max_length=255)
     in_charge = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="archived_in_charge")
     priority = models.CharField(max_length=6)
+    active = models.BooleanField(default=True)
     assign = models.ManyToManyField(User, related_name="archived_projects", blank=True)
     date_created = models.DateTimeField()
+    updated_at = models.DateTimeField(null=True, blank=True)
     photo = models.TextField(blank=True, null=True)
     tags = models.ManyToManyField(Tag, related_name="archived_projects", blank=True)
     template = models.ForeignKey('templates.Template', on_delete=models.SET_NULL, null=True, blank=True, related_name='archived_projects')
@@ -115,8 +118,26 @@ class ArchivedTag(models.Model):
 
 
 class ArchivedTask(models.Model):
+    original_id = models.IntegerField(null=True, blank=True)
     archived_column = models.ForeignKey(ArchivedColumn, on_delete=models.CASCADE, related_name='archived_tasks')
     archived_project = models.ForeignKey(ArchivedProject, on_delete=models.CASCADE, related_name='archived_tasks')
+    active = models.BooleanField(default=True)
+    progress = models.FloatField(default=0.0)
+    duration = models.PositiveIntegerField(default=1)
+    parent = models.ForeignKey(
+        'self',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='archived_subtasks'
+    )
+    dependencies = models.ManyToManyField(
+        'self',
+        symmetrical=False,
+        blank=True,
+        related_name='archived_dependents',
+    )
+    open = models.BooleanField(default=True)
     name = models.CharField(max_length=255)
     description = models.CharField(max_length=255)
     priority = models.CharField(max_length=6)
@@ -146,6 +167,13 @@ class ArchivedEvidence(models.Model):
 class ArchivedFile(models.Model):
     archived_evidence = models.ForeignKey(ArchivedEvidence, related_name='archived_files', on_delete=models.CASCADE)
     file = models.FileField(upload_to='archived_evidence_files/')
+    user = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='archived_files'
+    )
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
 class ArchivedComment(models.Model):
@@ -188,4 +216,3 @@ class ArchivedReviewTaskHistory(models.Model):
     created_at = models.DateTimeField()
     good_tasks = models.ManyToManyField(ArchivedTask, related_name='archived_history_good_tasks', blank=True)
     bad_tasks = models.ManyToManyField(ArchivedTask, related_name='archived_history_bad_tasks', blank=True)
-

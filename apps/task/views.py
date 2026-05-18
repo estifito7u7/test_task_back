@@ -494,6 +494,19 @@ class TaskViewSet(viewsets.ModelViewSet):
         columns = Column.objects.filter(project=task.column.project).order_by('id')
         first_column = columns.first()
         last_column = columns.last()
+        if last_column and last_column.id == new_column_id:
+            blockers = task.dependencies.exclude(status=Task.COMPLETED)
+            if blockers.exists():
+                blocker_ids = list(blockers.values_list('id', flat=True))
+                return Response(
+                    {
+                        'error': (
+                            'No puedes mover la tarea a completadas porque tiene '
+                            f'dependencias pendientes: {blocker_ids}'
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
         with transaction.atomic():
             # Reordenar posiciones en la columna

@@ -79,3 +79,23 @@ def send_notification(
     )
 
     return payload  # opcional: útil para testing
+
+
+# ===============================
+# BROADCAST PARA ACTUALIZAR GRUPOS
+# ===============================
+
+def broadcast_ws(user_id, data):
+
+    channel_layer = get_channel_layer()
+
+    if not channel_layer:
+        return
+
+    async_to_sync(channel_layer.group_send)(
+        f"user_{user_id}",
+        {
+            "type": "ws.message",
+            "data": data
+        }
+    )

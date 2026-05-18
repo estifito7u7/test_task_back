@@ -252,8 +252,14 @@ from channels.layers import get_channel_layer
 from apps.projects.models import Project, ProjectInvitation, ArchivedProject
 from apps.groups.models import Group
 from apps.task.models import Task
+from apps.files.models import File
 from .serializers import ProjectSerializer, ArchivedProjectSerializer
 from apps.projects.utils import archive_project, notify_assigned_users, notify_invitation_users, restore_project
+from apps.projects.exceptions import (
+    ProjectArchiveError,
+    ProjectCodeConflictError,
+    ProjectRestoreError,
+)
 
 
 class IsProjectInCharge(BasePermission):
@@ -438,15 +444,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
     # ────────────────────────────────────────────────
     # Acciones existentes (con mejoras menores)
     # ────────────────────────────────────────────────
-    @action(detail=True, methods=['post'])
-    def archive(self, request, pk=None):
-        project = self.get_object()
-        try:
-            archived = archive_project(project)
-            self._notify_project_update_via_id(project.id, "archived")
-            return Response({"detail": "Proyecto archivado correctamente."}, status=200)
-        except Exception as e:
-            return Response({"detail": f"Error al archivar: {str(e)}"}, status=400)
+  
 
     @action(detail=False, methods=['post'], url_path='invite-by-code')
     def invite_by_code(self, request):
@@ -518,6 +516,40 @@ class ArchivedProjectViewSet(viewsets.ReadOnlyModelViewSet):
         user = self.request.user
         return ArchivedProject.objects.filter(Q(in_charge=user) | Q(assign=user)).distinct()
 
+    @staticmethod
+    def _serialize_file_location(request, file_field):
+        if not file_field:
+            return {"relative_path": None, "url": None, "storage_path": None}
+
+        data = {
+            "relative_path": getattr(file_field, "name", None),
+            "url": None,
+            "storage_path": None,
+        }
+
+        try:
+            file_url = file_field.url
+            data["url"] = request.build_absolute_uri(file_url) if request else file_url
+        except Exception:
+            data["url"] = None
+
+        try:
+            data["storage_path"] = file_field.path
+        except Exception:
+            data["storage_path"] = None
+
+        return data
+    @action(detail=True, methods=['post'])
+    def archive(self, request, pk=None):
+            project = self.get_object()
+            try:
+                archive_project(project)
+            except ProjectArchiveError as exc:
+                return Response({"detail": str(exc)}, status=400)
+
+            self._notify_project_update_via_id(project.id, "archived")
+            return Response({"detail": "Proyecto archivado correctamente."}, status=200)
+    
     @action(detail=True, methods=['post'])
     def restore(self, request, pk=None):
         archived_project = self.get_object()
@@ -525,11 +557,32 @@ class ArchivedProjectViewSet(viewsets.ReadOnlyModelViewSet):
 
         try:
             project = restore_project(archived_project, new_code)
-            return Response({
-                "detail": "Proyecto restaurado correctamente.",
-                "project_id": project.id,
-                "code": project.code,
-            }, status=status.HTTP_200_OK)
-        except Exception as e:
-            return Response({"detail": f"Error restaurando proyecto: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        except ProjectCodeConflictError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        except ProjectRestoreError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        restored_project = Project.objects.prefetch_related('project_tags', 'assign').get(pk=project.pk)
+        project_data = ProjectSerializer(restored_project, context={"request": request}).data
+        project_photo_location = self._serialize_file_location(request, restored_project.photo)
+
+        restored_files_qs = File.objects.filter(
+            evidence__task__project_id=project.id
+        ).select_related('evidence')
+        restored_files_locations = [
+            {
+                "file_id": restored_file.id,
+                "evidence_id": restored_file.evidence_id,
+                **self._serialize_file_location(request, restored_file.file),
+            }
+            for restored_file in restored_files_qs
+        ]
+
+        return Response({
+            "detail": "Proyecto restaurado correctamente.",
+            "project_id": project.id,
+            "code": project.code,
+            "project": project_data,
+            "project_photo_location": project_photo_location,
+            "restored_files_locations": restored_files_locations,
+        }, status=status.HTTP_200_OK)

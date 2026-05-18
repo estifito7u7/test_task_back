@@ -15,6 +15,7 @@ from apps.user.serializers import (
     PasswordResetRequestSerializer, RegisterSerializer,
     ResendActivationCodeSerializer, UserSerializer, LoginSerializer
 )
+import requests
 from rest_framework_simplejwt.tokens import UntypedToken
 from rest_framework_simplejwt.exceptions import InvalidToken
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
@@ -28,6 +29,33 @@ from email.mime.image import MIMEImage
 from django.core.cache import cache
 from django.contrib.auth.password_validation import validate_password
 
+
+def set_access_cookie(response, access_token: str):
+    response.set_cookie(
+        key=settings.SIMPLE_JWT.get("AUTH_COOKIE", "access_token"),
+        value=access_token,
+        httponly=True,
+        secure=settings.SIMPLE_JWT.get("AUTH_COOKIE_SECURE", not settings.DEBUG),
+        samesite=settings.SIMPLE_JWT.get("AUTH_COOKIE_SAMESITE", "Lax"),
+        path=settings.SIMPLE_JWT.get("AUTH_COOKIE_PATH", "/"),
+        domain=settings.SIMPLE_JWT.get("AUTH_COOKIE_DOMAIN"),
+        max_age=60 * 10,  # ACCESS_TOKEN_LIFETIME = 10 minutos
+    )
+
+
+def set_refresh_cookie(response, refresh_token: str):
+    response.set_cookie(
+        key=settings.SIMPLE_JWT.get("AUTH_COOKIE_REFRESH", "refresh_token"),
+        value=refresh_token,
+        httponly=settings.SIMPLE_JWT.get("AUTH_COOKIE_HTTP_ONLY", True),
+        secure=settings.SIMPLE_JWT.get("AUTH_COOKIE_SECURE", not settings.DEBUG),
+        samesite=settings.SIMPLE_JWT.get("AUTH_COOKIE_SAMESITE", "Lax"),
+        path=settings.SIMPLE_JWT.get("AUTH_COOKIE_PATH", "/"),
+        domain=settings.SIMPLE_JWT.get("AUTH_COOKIE_DOMAIN"),
+        max_age=60 * 60 * 24 * 7,  # ejemplo 7 días
+    )
+
+    
 # ====================== CSRF ======================
 class CSRFTokenView(APIView):
     permission_classes = [permissions.AllowAny]
@@ -52,15 +80,8 @@ class LoginView(APIView):
             "user": UserSerializer(user).data
         })
 
-        # 🔥 COOKIE REFRESH
-        response.set_cookie(
-            key="refresh_token",
-            value=str(refresh),
-            httponly=True,
-            secure=False,      # True en prod
-            samesite="Lax",
-            path="/",
-        )
+        set_access_cookie(response, access)
+        set_refresh_cookie(response, str(refresh))
 
         return response
 
@@ -68,29 +89,33 @@ class LoginView(APIView):
 
 # ====================== GOOGLE LOGIN ======================
 
-import requests
-from django.core.files.base import ContentFile
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import permissions
-from rest_framework_simplejwt.tokens import RefreshToken
-from google.oauth2 import id_token
-from google.auth.transport import requests as google_requests
+
+
 
 class GoogleLoginView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+
         token = request.data.get("token")
+
         if not token:
-            return Response({"error": "Falta token"}, 400)
+            return Response({"error": "No token"}, 400)
 
         try:
+
+            # ✅ VERIFICAR TOKEN
             info = id_token.verify_oauth2_token(
                 token,
-                google_requests.Request(),
-                settings.GOOGLE_CLIENT_ID
+                google_requests.Request()
             )
+
+            # ✅ VALIDAR CLIENT ID MANUALMENTE
+            if info["aud"] != settings.GOOGLE_CLIENT_ID:
+                return Response(
+                    {"error": "CLIENT_ID incorrecto"},
+                    400
+                )
 
             email = info["email"]
 
@@ -104,37 +129,28 @@ class GoogleLoginView(APIView):
                 }
             )
 
-            # 🔥 Guardar foto SOLO si viene y el usuario no tiene
-            picture_url = info.get("picture")
-            if picture_url and not user.photo:
-                img_response = requests.get(picture_url)
-                if img_response.status_code == 200:
-                    user.photo.save(
-                        f"{email}_google.jpg",
-                        ContentFile(img_response.content),
-                        save=True
-                    )
-
             refresh = RefreshToken.for_user(user)
 
             response = Response({
                 "access": str(refresh.access_token),
-                "user": UserSerializer(user, context={"request": request}).data
+                "user": UserSerializer(user).data
             })
 
-            response.set_cookie(
-                key="refresh_token",
-                value=str(refresh),
-                httponly=True,
-                secure=False,      # True en producción (HTTPS)
-                samesite="Lax",
-                path="/",
-            )
+            set_access_cookie(response, str(refresh.access_token))
+            set_refresh_cookie(response, str(refresh))
 
             return response
 
-        except ValueError:
-            return Response({"error": "Token inválido"}, 400)
+
+        except Exception as e:
+
+            print("GOOGLE LOGIN ERROR:", str(e))
+
+            return Response(
+                {"error": str(e)},
+                status=400
+            )
+
 
 
 
@@ -144,29 +160,25 @@ class RefreshView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        refresh_token = request.COOKIES.get("refresh_token")
-
+        refresh_cookie_name = settings.SIMPLE_JWT.get("AUTH_COOKIE_REFRESH", "refresh_token")
+        refresh_token = request.COOKIES.get(refresh_cookie_name)
         if not refresh_token:
-            return Response(
-                {"detail": "No refresh token"},
-                status=401
-            )
+            return Response({"detail": "No refresh token"}, status=401)
 
         try:
-            refresh = RefreshToken(refresh_token)
-            access = str(refresh.access_token)
+            old_refresh = RefreshToken(refresh_token)
 
-            response = Response({
-                "access": access
-            })
+            # rotación manual si no lo haces por settings
+            old_refresh.blacklist()
+            new_refresh = RefreshToken.for_user(UserAccount.objects.get(id=old_refresh["user_id"]))
+            access = str(new_refresh.access_token)
 
+            response = Response({"access": access}, status=200)
+            set_access_cookie(response, access)
+            set_refresh_cookie(response, str(new_refresh))
             return response
-
-        except TokenError:
-            return Response(
-                {"detail": "Refresh inválido o expirado"},
-                status=401
-            )
+        except Exception:
+            return Response({"detail": "Refresh inválido o expirado"}, status=401)
 
 
 
@@ -175,27 +187,48 @@ class LogoutView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        response = Response({"message": "Logout exitoso"})
+        refresh_cookie_name = settings.SIMPLE_JWT.get("AUTH_COOKIE_REFRESH", "refresh_token")
+        refresh_token = request.COOKIES.get(refresh_cookie_name)
+        if refresh_token:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except TokenError:
+                pass
 
-        response.delete_cookie("access_token")
-        response.delete_cookie("refresh_token")
-
+        response = Response({"message": "Logout exitoso"}, status=200)
+        cookie_path = settings.SIMPLE_JWT.get("AUTH_COOKIE_PATH", "/")
+        cookie_domain = settings.SIMPLE_JWT.get("AUTH_COOKIE_DOMAIN")
+        response.delete_cookie(settings.SIMPLE_JWT.get("AUTH_COOKIE", "access_token"), path=cookie_path, domain=cookie_domain)
+        response.delete_cookie(settings.SIMPLE_JWT.get("AUTH_COOKIE_REFRESH", "refresh_token"), path=cookie_path, domain=cookie_domain)
         return response
+
 
 
 # ====================== ME ======================
 class MeView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+
     def get(self, request):
-            serializer = UserSerializer(
-                request.user,
-                context={'request': request}
-            )
+        serializer = UserSerializer(request.user, context={"request": request})
+        return Response(serializer.data, status=200)
+
 
 # ====================== LIST USERS ======================
 class UserListView(APIView):
+
     def get(self, request):
-        return Response(UserSerializer(UserAccount.objects.all(), many=True).data)
+
+        users = UserAccount.objects.all()
+
+        serializer = UserSerializer(
+            users,
+            many=True,
+            context={'request': request}
+        )
+
+        return Response(serializer.data)
+
 
 # ====================== REGISTER ======================
 class RegisterView(APIView):

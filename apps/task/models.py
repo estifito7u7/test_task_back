@@ -54,6 +54,12 @@ class Task(models.Model):
             blank=True,
             related_name="subtasks"
         )
+    dependencies = models.ManyToManyField(
+        "self",
+        symmetrical=False,
+        blank=True,
+        related_name="dependents",
+    )
     open = models.BooleanField(default=True)
     name = models.CharField(max_length=255)
     description = models.CharField(max_length=255)

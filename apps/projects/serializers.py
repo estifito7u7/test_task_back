@@ -1,4 +1,5 @@
 import base64
+import binascii
 import uuid
 from django.core.files.base import ContentFile
 from rest_framework import serializers
@@ -34,7 +35,9 @@ class ProjectSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
-    tags = TagSerializer(many=True, write_only=True, required=False)
+    # Fuente canónica: Tag.project (related_name='project_tags').
+    # Se sincroniza también el M2M project.tags para compatibilidad.
+    tags = TagSerializer(many=True, source='project_tags', required=False)
 
     # Para lectura
     permissions = serializers.SerializerMethodField()
@@ -65,7 +68,7 @@ class ProjectSerializer(serializers.ModelSerializer):
                 ext = format.split("/")[-1]
                 file_name = f"{uuid.uuid4()}.{ext}"
                 data["photo"] = ContentFile(base64.b64decode(imgstr), name=file_name)
-            except Exception:
+            except (ValueError, TypeError, binascii.Error):
                 raise serializers.ValidationError({"photo": "Imagen en base64 inválida."})
         return super().to_internal_value(data)
 
@@ -88,7 +91,7 @@ class ProjectSerializer(serializers.ModelSerializer):
                 )
 
     def create(self, validated_data):
-        tags_data = validated_data.pop('tags', [])
+        tags_data = validated_data.pop('project_tags', [])
         assign_data = validated_data.pop('assign', [])
         template = validated_data.pop('template', None)
         permissions_data = validated_data.pop('permissions_input', None)
@@ -102,8 +105,17 @@ class ProjectSerializer(serializers.ModelSerializer):
         invitations.delete()
 
         # Tags
-        for tag in tags_data:
-            Tag.objects.create(project=project, **tag)
+        if tags_data:
+            created_tags = []
+            for tag in tags_data:
+                created_tags.append(
+                    Tag.objects.create(
+                        project=project,
+                        name=tag.get('name'),
+                        color=tag.get('color', '#000000'),
+                    )
+                )
+            project.tags.set(created_tags)
 
         # Columns desde template
         if template:
@@ -123,10 +135,10 @@ class ProjectSerializer(serializers.ModelSerializer):
                 ext = format.split("/")[-1]
                 file_name = f"{uuid.uuid4()}.{ext}"
                 validated_data["photo"] = ContentFile(base64.b64decode(imgstr), name=file_name)
-            except Exception:
+            except (ValueError, TypeError, binascii.Error):
                 raise serializers.ValidationError({"photo": "Imagen en base64 inválida."})
 
-        tags_data = validated_data.pop('tags', None)
+        tags_data = validated_data.pop('project_tags', None)
         assign_data = validated_data.pop('assign', None)
         template = validated_data.pop('template', None)
         permissions_data = validated_data.pop('permissions_input', None)
@@ -160,14 +172,16 @@ class ProjectSerializer(serializers.ModelSerializer):
         # Actualizar tags
         if tags_data is not None:
             new_tag_names = {tag['name'] for tag in tags_data}
-            instance.tags.exclude(name__in=new_tag_names).delete()
+            Tag.objects.filter(project=instance).exclude(name__in=new_tag_names).delete()
+            synced_tags = []
             for tag in tags_data:
                 tag_obj, _ = Tag.objects.update_or_create(
                     project=instance,
-                    name=tag['name'],
+                    name=tag.get('name'),
                     defaults={'color': tag.get('color', '#000000')}
                 )
-                instance.tags.add(tag_obj)
+                synced_tags.append(tag_obj)
+            instance.tags.set(synced_tags)
 
         # Actualizar permisos
         self._save_permissions(instance, permissions_data)

@@ -1,8 +1,8 @@
-from datetime import timezone
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 from django.utils.crypto import get_random_string
 from django.db import transaction
+from django.utils import timezone
 from apps.projects.models import (
     ArchivedProjectPermission, ArchivedReviewTask, ArchivedReviewTaskHistory, ArchivedTag, Project, ArchivedProject, ArchivedColumn, ArchivedTask,
     ArchivedEvidence, ArchivedComment, ArchivedReaction, ArchivedFile
@@ -20,12 +20,19 @@ from apps.files.signals import delete_evidence_folder
 from django.db.models.signals import post_delete
 
 from apps.evidences.signals import delete_file_from_storage
+from apps.projects.exceptions import (
+    ProjectArchiveError,
+    ProjectCodeConflictError,
+)
 
 def notify_assigned_users(project):
     channel_layer = get_channel_layer()
+    if not channel_layer:
+        return
     
     user_ids = list(project.assign.values_list("id", flat=True))  # usuarios asignados
-    user_ids.append(project.in_charge.id)  # incluir encargado
+    if project.in_charge_id:
+        user_ids.append(project.in_charge_id)  # incluir encargado
 
     for user_id in set(user_ids):
         async_to_sync(channel_layer.group_send)(
@@ -70,6 +77,9 @@ def generate_unique_code(length=8):
 
 @transaction.atomic
 def archive_project(project: Project) -> ArchivedProject:
+    if not project.pk:
+        raise ProjectArchiveError("No se puede archivar un proyecto sin ID.")
+
     # 🔌 Desconectar el signal que borra carpetas
     post_delete.disconnect(delete_evidence_folder, sender=Evidence)
     post_delete.disconnect(delete_file_from_storage, sender=File)
@@ -82,13 +92,16 @@ def archive_project(project: Project) -> ArchivedProject:
             description=project.description,
             in_charge=project.in_charge,
             priority=project.priority,
+            active=project.active,
             date_created=project.date_created,
+            updated_at=project.updated_at,
             photo=project.photo,
             template=project.template,
             start_date=project.start_date,  
             end_date=project.end_date,    
         )
         archived_project.assign.set(project.assign.all())
+        archived_project.tags.set(project.project_tags.all())
 
         # Archivar permisos
         permissions = ProjectPermission.objects.filter(project=project)
@@ -100,7 +113,7 @@ def archive_project(project: Project) -> ArchivedProject:
             )
 
         # Archivar tags
-        for tag in project.tags.all():
+        for tag in project.project_tags.all():
             ArchivedTag.objects.create(
                 archived_project=archived_project,
                 original_id=tag.id,
@@ -110,6 +123,7 @@ def archive_project(project: Project) -> ArchivedProject:
 
         # Diccionario de tareas
         original_to_archived_task = {}
+        archived_dependencies_map = {}
 
         # Archivar columnas y tareas
         for column in project.columns.all():
@@ -119,8 +133,13 @@ def archive_project(project: Project) -> ArchivedProject:
             )
             for task in column.tasks.all():
                 archived_task = ArchivedTask.objects.create(
+                    original_id=task.id,
                     archived_column=archived_column,
                     archived_project=archived_project,
+                    active=task.active,
+                    progress=task.progress,
+                    duration=task.duration,
+                    open=task.open,
                     name=task.name,
                     description=task.description,
                     priority=task.priority,
@@ -144,6 +163,7 @@ def archive_project(project: Project) -> ArchivedProject:
                 archived_task.original_tags.set(archived_tags_for_task)
 
                 original_to_archived_task[task.id] = archived_task
+                archived_dependencies_map[task.id] = list(task.dependencies.values_list('id', flat=True))
 
                 # Archivar evidencias
                 for evidence in task.evidences.all():
@@ -185,6 +205,25 @@ def archive_project(project: Project) -> ArchivedProject:
                                 archived_comment=archived_comment,
                                 type=reaction.type,
                             )
+
+        # Relacionar parent y dependencies luego de crear todas las tareas
+        for column in project.columns.all():
+            for task in column.tasks.all():
+                archived_task = original_to_archived_task.get(task.id)
+                if not archived_task:
+                    continue
+
+                if task.parent_id and task.parent_id in original_to_archived_task:
+                    archived_task.parent = original_to_archived_task[task.parent_id]
+                    archived_task.save(update_fields=['parent'])
+
+                dependency_ids = archived_dependencies_map.get(task.id, [])
+                if dependency_ids:
+                    archived_task.dependencies.set([
+                        original_to_archived_task[dep_id]
+                        for dep_id in dependency_ids
+                        if dep_id in original_to_archived_task
+                    ])
 
         # Archivar review tasks
         for review_task in project.review_tasks.all():
@@ -242,7 +281,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
         new_code = generate_unique_code()
 
     if Project.objects.filter(code=new_code).exists():
-        raise ValueError("Ya existe un proyecto con este código.")
+        raise ProjectCodeConflictError("Ya existe un proyecto con este código.")
 
     # ✅ Restaurar el proyecto base
     project = Project.objects.create(
@@ -251,7 +290,9 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
         description=archived_project.description,
         in_charge=archived_project.in_charge,
         priority=archived_project.priority,
+        active=archived_project.active,
         date_created=archived_project.date_created,
+        updated_at=archived_project.updated_at or timezone.now(),
         photo=archived_project.photo,
         template=archived_project.template,
         start_date=archived_project.start_date, 
@@ -272,6 +313,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
 
     # ✅ Restaurar columnas y tareas
     archived_to_restored_tasks = {}
+    archived_dependencies_map = {}
     for archived_column in archived_project.archived_columns.all():
         column = Column.objects.create(
             project=project,
@@ -281,6 +323,10 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
             task = Task.objects.create(
                 column=column,
                 project=project,
+                active=archived_task.active,
+                progress=archived_task.progress,
+                duration=archived_task.duration,
+                open=archived_task.open,
                 name=archived_task.name,
                 description=archived_task.description,
                 priority=archived_task.priority,
@@ -306,6 +352,9 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
             task.tags.set(restored_tags)
 
             archived_to_restored_tasks[archived_task.id] = task
+            archived_dependencies_map[archived_task.id] = list(
+                archived_task.dependencies.values_list('id', flat=True)
+            )
 
             # ✅ Restaurar evidencias y archivos
             old_to_new_comments = {}
@@ -320,6 +369,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                     File.objects.create(
                         evidence=evidence,
                         file=archived_file.file,
+                        user=archived_file.user,
                     )
 
                 # ✅ Restaurar comentarios
@@ -351,8 +401,34 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                             type=archived_reaction.type,
                         )
 
+    # Restaurar parent y dependencies al final para conservar relaciones
+    for archived_column in archived_project.archived_columns.all():
+        for archived_task in archived_column.archived_tasks.all():
+            restored_task = archived_to_restored_tasks.get(archived_task.id)
+            if not restored_task:
+                continue
+
+            if archived_task.parent_id and archived_task.parent_id in archived_to_restored_tasks:
+                restored_task.parent = archived_to_restored_tasks[archived_task.parent_id]
+                restored_task.save(update_fields=['parent'])
+
+            dependency_ids = archived_dependencies_map.get(archived_task.id, [])
+            if dependency_ids:
+                restored_task.dependencies.set([
+                    archived_to_restored_tasks[dep_id]
+                    for dep_id in dependency_ids
+                    if dep_id in archived_to_restored_tasks
+                ])
+
     # ✅ Restaurar permisos del proyecto original
     archived_permissions = ArchivedProjectPermission.objects.filter(archived_project=archived_project)
+    for archived_permission in archived_permissions:
+        ProjectPermission.objects.create(
+            project=project,
+            user=archived_permission.user,
+            permission=archived_permission.permission,
+        )
+
     for archived_review in archived_project.archived_review_tasks.all():
         new_review = ReviewTask.objects.create(project=project)
 

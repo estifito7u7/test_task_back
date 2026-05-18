@@ -1,6 +1,15 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from .views import ProjectFilesView, ReviewTaskHistoryViewSet, SaveReviewTasks, TaskReviewByProjectView, tasks_activity_over_time, tasks_priority_summary, tasks_status_summary
+from .views import (
+    ProjectFilesView,
+    ProjectReviewReportPdfView,
+    ReviewTaskHistoryViewSet,
+    SaveReviewTasks,
+    TaskReviewByProjectView,
+    tasks_activity_over_time,
+    tasks_priority_summary,
+    tasks_status_summary,
+)
 
 router = DefaultRouter()
 router.register(
@@ -16,5 +25,6 @@ urlpatterns = [
     path('projects/<int:project_id>/tasks/status-summary/', tasks_status_summary),
     path('projects/<int:project_id>/tasks/priority-summary/', tasks_priority_summary),
     path('projects/<int:project_id>/tasks/activity-over-time/', tasks_activity_over_time),
+    path('projects/<int:project_id>/review-report/pdf/', ProjectReviewReportPdfView.as_view(), name='project-review-report-pdf'),
     path('', include(router.urls)),
 ]

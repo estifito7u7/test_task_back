@@ -1,88 +1,7 @@
-# from rest_framework import serializers
-# from apps.task.models import Task
-# from apps.columns.models import Column
-# from django.contrib.auth import get_user_model
-# from rest_framework import serializers
-# from apps.task.models import TaskChange
-# from apps.projects.models import Project
-# from apps.tags.models import Tag
-# from django.utils import timezone
-# from django.utils.timezone import now
-# User = get_user_model()
-
-# class UserSerializer(serializers.ModelSerializer):
-#     class Meta:
-#         model = User
-#         fields = ['id', 'email', 'first_name', 'last_name', 'photo']
-
-
-# class TaskSerializer(serializers.ModelSerializer):
-#     column_id = serializers.CharField(source='column.id', read_only=True)
-#     assign = serializers.PrimaryKeyRelatedField(
-#         queryset=User.objects.all(),
-#         many=True,
-#         required=False
-#     )
-#     tags = serializers.PrimaryKeyRelatedField(
-#         queryset=Tag.objects.all(),
-#         many=True
-#     )
-#     in_charge = UserSerializer(read_only=True)
-#     in_charge_id = serializers.PrimaryKeyRelatedField(
-#         queryset=User.objects.all(),
-#         source="in_charge",
-#         write_only=True
-#     )
-
-#     class Meta:
-#         model = Task
-#         fields = [
-#             'id', 'name', 'description', 'assign',
-#             'date_created', 'priority', 'status', 'position',
-#             'end_date', 'start_date', 'parent' , 'open', 'duration' , 'progress' ,'column', 'column_id', 'is_evidence',
-#             'tags', 'project', 'in_charge', 'in_charge_id', 'active'
-#         ]
-
-#     def update(self, instance, validated_data):
-#             validated_data.pop('in_charge', None)
-#             validated_data.pop('in_charge_id', None)
-
-#             many_to_many_fields = ['tags', 'assign']
-
-#             for attr, value in validated_data.items():
-#                 if attr in many_to_many_fields:
-#                     # Limpieza explícita + set (más confiable)
-#                     m2m_field = getattr(instance, attr)
-#                     m2m_field.clear()
-#                     if value:  # evita error si value es []
-#                         m2m_field.set(value)
-#                 else:
-#                     setattr(instance, attr, value)
-
-#             # Recalcular active de forma segura
-#             instance.active = bool(
-#                 instance.end_date and instance.end_date > timezone.now()
-#             )
-
-#             # Guardar con los campos modificados
-#             instance.save()
-
-#             # Opcional: refrescar desde DB para retornar datos frescos
-#             instance.refresh_from_db()
-
-#             return instance
-# class TaskChangeSerializer(serializers.ModelSerializer):
-#     class Meta:
-#         model = TaskChange
-#         fields = ['id', 'task', 'change_type', 'before_data', 'after_data', 'timestamp']
-
-
-
-
-
 from rest_framework import serializers
 from django.utils import timezone
 from django.contrib.auth import get_user_model
+from rest_framework.exceptions import ValidationError
 
 from apps.task.models import Task, TaskChange
 from apps.columns.models import Column
@@ -90,6 +9,30 @@ from apps.projects.models import Project
 from apps.tags.models import Tag
 
 User = get_user_model()
+
+
+def _would_create_cycle(task, dependencies):
+    """
+    Detecta ciclos del tipo A -> ... -> B y luego B -> A.
+    """
+    if not task or not task.pk:
+        return False
+
+    task_id = task.id
+    stack = [dep.id for dep in dependencies if dep.id]
+    visited = set()
+
+    while stack:
+        current_id = stack.pop()
+        if current_id == task_id:
+            return True
+        if current_id in visited:
+            continue
+        visited.add(current_id)
+        next_ids = Task.objects.filter(id=current_id).values_list('dependencies__id', flat=True)
+        stack.extend(dep_id for dep_id in next_ids if dep_id is not None)
+
+    return False
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -119,6 +62,11 @@ class TaskCreateSerializer(serializers.ModelSerializer):
         many=True,
         required=False
     )
+    dependencies = serializers.PrimaryKeyRelatedField(
+        queryset=Task.objects.all(),
+        many=True,
+        required=False
+    )
     
     in_charge = UserSerializer(read_only=True)
     in_charge_id = serializers.PrimaryKeyRelatedField(
@@ -135,7 +83,8 @@ class TaskCreateSerializer(serializers.ModelSerializer):
             'date_created', 'priority', 'status', 'position',
             'end_date', 'start_date', 'parent', 'open', 'duration',
             'progress', 'column', 'column_id', 'is_evidence',
-            'tags', 'project', 'in_charge', 'in_charge_id', 'active'
+            'tags', 'project', 'in_charge', 'in_charge_id', 'active',
+            'dependencies'
         ]
         read_only_fields = [
             'id', 'date_created', 'column_id', 'active', 'position'
@@ -144,6 +93,7 @@ class TaskCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         assign_data = validated_data.pop('assign', [])
         tags_data = validated_data.pop('tags', [])
+        dependencies_data = validated_data.pop('dependencies', [])
 
         # Crear la tarea
         task = Task.objects.create(**validated_data)
@@ -153,6 +103,8 @@ class TaskCreateSerializer(serializers.ModelSerializer):
             task.assign.set(assign_data)
         if tags_data:
             task.tags.set(tags_data)
+        if dependencies_data:
+            task.dependencies.set(dependencies_data)
 
         # Asegurar que el responsable esté en los asignados (buena práctica)
         if task.in_charge and task.in_charge not in task.assign.all():
@@ -163,6 +115,31 @@ class TaskCreateSerializer(serializers.ModelSerializer):
         task.save()
 
         return task
+
+    def validate(self, attrs):
+        dependencies = attrs.get('dependencies', [])
+        project = attrs.get('project')
+        target_status = attrs.get('status', Task.CREATED)
+
+        if project and dependencies:
+            invalid_dependencies = [dep.id for dep in dependencies if dep.project_id != project.id]
+            if invalid_dependencies:
+                raise ValidationError({
+                    'dependencies': (
+                        'Todas las dependencias deben pertenecer al mismo proyecto '
+                        f'que la tarea. IDs inválidos: {invalid_dependencies}'
+                    )
+                })
+
+        blockers = [dep.id for dep in dependencies if dep.status != Task.COMPLETED]
+        if target_status == Task.COMPLETED and blockers:
+            raise ValidationError({
+                'status': (
+                    'No puedes completar esta tarea porque tiene dependencias pendientes. '
+                    f'IDs bloqueantes: {blockers}'
+                )
+            })
+        return attrs
 
 
 # ────────────────────────────────────────────────
@@ -184,19 +161,26 @@ class TaskUpdateSerializer(serializers.ModelSerializer):
         many=True,
         required=False
     )
+    dependencies = serializers.PrimaryKeyRelatedField(
+        queryset=Task.objects.all(),
+        many=True,
+        required=False
+    )
 
     class Meta:
         model = Task
         fields = [
             'name', 'description', 'assign', 'priority', 'status', 'position',
             'end_date', 'start_date', 'parent', 'open', 'duration',
-            'progress', 'column', 'is_evidence', 'tags', 'active'
+            'progress', 'column', 'is_evidence', 'tags', 'active',
+            'dependencies'
         ]
         read_only_fields = ['active']  # se recalcula automáticamente
 
     def update(self, instance, validated_data):
         assign_data = validated_data.pop('assign', None)
         tags_data = validated_data.pop('tags', None)
+        dependencies_data = validated_data.pop('dependencies', None)
 
         # Actualizar campos simples
         for attr, value in validated_data.items():
@@ -207,12 +191,52 @@ class TaskUpdateSerializer(serializers.ModelSerializer):
             instance.assign.set(assign_data)
         if tags_data is not None:
             instance.tags.set(tags_data)
+        if dependencies_data is not None:
+            instance.dependencies.set(dependencies_data)
 
         # Siempre recalcular active basado en end_date actual
         instance.active = bool(instance.end_date and instance.end_date > timezone.now())
 
         instance.save()
         return instance
+
+    def validate(self, attrs):
+        dependencies = attrs.get('dependencies')
+        project = self.instance.project
+
+        if dependencies is not None:
+            if any(dep.id == self.instance.id for dep in dependencies):
+                raise ValidationError({'dependencies': 'Una tarea no puede depender de sí misma.'})
+
+            invalid_dependencies = [dep.id for dep in dependencies if dep.project_id != project.id]
+            if invalid_dependencies:
+                raise ValidationError({
+                    'dependencies': (
+                        'Todas las dependencias deben pertenecer al mismo proyecto '
+                        f'que la tarea. IDs inválidos: {invalid_dependencies}'
+                    )
+                })
+
+            if _would_create_cycle(self.instance, dependencies):
+                raise ValidationError({'dependencies': 'La relación generaría un ciclo de dependencias.'})
+
+        target_status = attrs.get('status', self.instance.status)
+        if dependencies is not None:
+            blocker_ids = [dep.id for dep in dependencies if dep.status != Task.COMPLETED]
+        else:
+            blocker_ids = list(
+                self.instance.dependencies.exclude(status=Task.COMPLETED).values_list('id', flat=True)
+            )
+
+        if target_status == Task.COMPLETED and blocker_ids:
+            raise ValidationError({
+                'status': (
+                    'No puedes completar esta tarea porque tiene dependencias pendientes. '
+                    f'IDs bloqueantes: {blocker_ids}'
+                )
+            })
+
+        return attrs
 
 
 # ────────────────────────────────────────────────
@@ -235,7 +259,8 @@ class TaskReadSerializer(serializers.ModelSerializer):
             'id', 'name', 'description', 'assign', 'date_created',
             'priority', 'status', 'position', 'end_date', 'start_date',
             'parent', 'open', 'duration', 'progress', 'column', 'column_id',
-            'is_evidence', 'tags', 'project', 'in_charge', 'active'
+            'is_evidence', 'tags', 'project', 'in_charge', 'active',
+            'dependencies'
         ]
 
 
