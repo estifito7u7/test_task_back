@@ -1,6 +1,6 @@
-from datetime import datetime
 from django.db import models
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 import os
 from apps.tags.models import Tag
 
@@ -45,7 +45,7 @@ class Project(models.Model):
         related_name="assigned_projects",
         blank=True
     )
-    date_created = models.DateTimeField(default=datetime.now)
+    date_created = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     end_date = models.DateTimeField(null=True, blank=False)
     start_date = models.DateTimeField(null=True, blank=False)
@@ -147,7 +147,7 @@ class ArchivedTask(models.Model):
     content = models.TextField(blank=True)
     position = models.PositiveIntegerField(default=0)
     is_evidence = models.BooleanField(default=False)
-    date_created = models.DateTimeField(default=datetime.now)
+    date_created = models.DateTimeField(default=timezone.now)
     assign = models.ManyToManyField(User, related_name='archived_tasks', blank=True)
     tags = models.ManyToManyField(Tag, related_name='archived_tasks', blank=True)
     original_tags = models.ManyToManyField(ArchivedTag, related_name='archived_original_tags', blank=True) 

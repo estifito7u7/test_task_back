@@ -1,34 +1,29 @@
 from rest_framework_simplejwt.authentication import JWTAuthentication
-from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
-from django.conf import settings
+from datetime import timedelta
+
+from django.db.models import Q
+from django.utils import timezone
+
+from .models import UserAccount
+
+
+def mark_user_seen(user):
+    now = timezone.now()
+    cutoff = now - timedelta(minutes=2)
+    if user.last_seen_at is None or user.last_seen_at < cutoff:
+        UserAccount.objects.filter(pk=user.pk).filter(
+            Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff)
+        ).update(last_seen_at=now)
+        user.last_seen_at = now
 
 
 class CookieJWTAuthentication(JWTAuthentication):
+    """Compatibility import: API access requires an explicit Bearer token.
 
+    Refresh cookies are accepted only by the CSRF-protected session endpoints.
+    """
     def authenticate(self, request):
-        # 1. Authorization header (Postman / mobile)
-        header = self.get_header(request)
-        if header is not None:
-            raw_token = self.get_raw_token(header)
-            if raw_token is not None:
-                return self._authenticate_token(raw_token)
-
-        # 2. Cookie (browser)
-        raw_token = request.COOKIES.get(settings.SIMPLE_JWT['AUTH_COOKIE'])
-        if raw_token is None:
-            return None
-
-        return self._authenticate_token(raw_token)
-
-    def _authenticate_token(self, raw_token):
-        try:
-            validated_token = self.get_validated_token(raw_token)
-            user = self.get_user(validated_token)
-            return user, validated_token
-
-        except (InvalidToken, TokenError):
-            # 🔥 token vencido → deja que el refresh lo arregle
-            return None
-
-        except Exception:
-            return None
+        result = super().authenticate(request)
+        if result is not None:
+            mark_user_seen(result[0])
+        return result

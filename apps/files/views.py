@@ -2,6 +2,7 @@
 from rest_framework import viewsets, permissions
 from .models import File
 from .serializers import UploadedFileSerializer
+from apps.projects.access import accessible_projects
 
 class FileViewSet(viewsets.ModelViewSet):
 
@@ -12,7 +13,7 @@ class FileViewSet(viewsets.ModelViewSet):
     # Opcional: filtrar por evidencia con ?evidence_id=
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().filter(evidence__task__project__in=accessible_projects(user))
         evidence_id = self.request.query_params.get('evidence_id')
         if evidence_id:
             qs = qs.filter(evidence_id=evidence_id)

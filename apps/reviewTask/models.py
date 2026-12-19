@@ -26,3 +26,23 @@ class ReviewTaskHistory(models.Model):
 
     def __str__(self):
         return f"{self.name} - {self.created_at}"
+
+
+class TaskReviewDecision(models.Model):
+    IN_REVIEW = 'in_review'
+    CHANGES_REQUESTED = 'changes_requested'
+    APPROVED = 'approved'
+    STATUS_CHOICES = [
+        (IN_REVIEW, 'En revisión'),
+        (CHANGES_REQUESTED, 'Requiere cambios'),
+        (APPROVED, 'Aprobado'),
+    ]
+
+    task = models.OneToOneField(Task, on_delete=models.CASCADE, related_name='review_decision')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=IN_REVIEW)
+    reason = models.TextField(blank=True)
+    reviewer = models.ForeignKey('user.UserAccount', on_delete=models.SET_NULL, null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['status', 'reviewed_at'])]

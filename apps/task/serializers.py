@@ -7,6 +7,21 @@ from apps.task.models import Task, TaskChange
 from apps.columns.models import Column
 from apps.projects.models import Project
 from apps.tags.models import Tag
+from apps.projects.access import require_project_access
+
+
+def validate_task_relations(user, attrs, project):
+    require_project_access(user, project)
+    column = attrs.get('column')
+    if column and column.project_id != project.pk:
+        raise ValidationError({'column': 'La columna debe pertenecer al proyecto.'})
+    for field in ('tags', 'dependencies'):
+        invalid = [item.pk for item in attrs.get(field, []) if item.project_id != project.pk]
+        if invalid:
+            raise ValidationError({field: f'Elementos de otro proyecto: {invalid}'})
+    parent = attrs.get('parent')
+    if parent and parent.project_id != project.pk:
+        raise ValidationError({'parent': 'La tarea padre debe pertenecer al proyecto.'})
 
 User = get_user_model()
 
@@ -67,6 +82,8 @@ class TaskCreateSerializer(serializers.ModelSerializer):
         many=True,
         required=False
     )
+    duration = serializers.IntegerField(min_value=1, required=False)
+    progress = serializers.FloatField(min_value=0, max_value=100, required=False)
     
     in_charge = UserSerializer(read_only=True)
     in_charge_id = serializers.PrimaryKeyRelatedField(
@@ -119,6 +136,8 @@ class TaskCreateSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         dependencies = attrs.get('dependencies', [])
         project = attrs.get('project')
+        if project is not None:
+            validate_task_relations(self.context['request'].user, attrs, project)
         target_status = attrs.get('status', Task.CREATED)
 
         if project and dependencies:
@@ -166,6 +185,8 @@ class TaskUpdateSerializer(serializers.ModelSerializer):
         many=True,
         required=False
     )
+    duration = serializers.IntegerField(min_value=1, required=False)
+    progress = serializers.FloatField(min_value=0, max_value=100, required=False)
 
     class Meta:
         model = Task
@@ -203,6 +224,7 @@ class TaskUpdateSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         dependencies = attrs.get('dependencies')
         project = self.instance.project
+        validate_task_relations(self.context['request'].user, attrs, project)
 
         if dependencies is not None:
             if any(dep.id == self.instance.id for dep in dependencies):
@@ -271,3 +293,24 @@ class TaskChangeSerializer(serializers.ModelSerializer):
     class Meta:
         model = TaskChange
         fields = ['id', 'task', 'change_type', 'before_data', 'after_data', 'timestamp']
+
+
+class MyTaskFiltersSerializer(serializers.Serializer):
+    search = serializers.CharField(required=False, allow_blank=True, max_length=200)
+    status = serializers.ChoiceField(choices=Task.STATUS_CHOICES, required=False, allow_blank=True)
+    priority = serializers.ChoiceField(choices=Task.PRIORITY_CHOICES, required=False, allow_blank=True)
+    project = serializers.IntegerField(required=False, min_value=1)
+    due = serializers.ChoiceField(choices=['', 'overdue', 'today', 'week'], required=False)
+    ordering = serializers.ChoiceField(choices=['due', 'priority', 'newest', 'name'], required=False)
+
+
+class MyTaskSerializer(TaskReadSerializer):
+    projectName = serializers.CharField(source='project.name', read_only=True)
+    columnName = serializers.CharField(source='column.name', read_only=True)
+    isOverdue = serializers.SerializerMethodField()
+
+    class Meta(TaskReadSerializer.Meta):
+        fields = [*TaskReadSerializer.Meta.fields, 'projectName', 'columnName', 'isOverdue']
+
+    def get_isOverdue(self, task):
+        return bool(task.end_date and task.status != Task.COMPLETED and task.end_date < self.context['now'])

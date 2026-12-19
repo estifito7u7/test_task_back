@@ -3,6 +3,7 @@
 
 # apps/groups/views.py → VERSIÓN FINAL 100% COMPLETA Y FUNCIONANDO (NADA FALTA)
 from tokenize import group
+from django.db import transaction
 from django.db.models import Q
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -137,7 +138,7 @@ class GroupViewSet(viewsets.ModelViewSet):
                 "type": "groups_updated"
             })
 
-            return Response({'message': f'Grupo "{group_name}" eliminado'}, status=200)
+        return Response({'message': f'Grupo "{group_name}" eliminado'}, status=200)
 
     # UNIRSE POR CÓDIGO
     @action(detail=False, methods=['post'])
@@ -227,16 +228,24 @@ class GroupViewSet(viewsets.ModelViewSet):
         if group.members.filter(id=invited_user.id).exists():
             return Response({"error": "Ya está en el grupo"}, status=400)
 
-        invitation, created = GroupInvitation.objects.update_or_create(
-            group=group,
-            invited_user=invited_user,
-            defaults={
-                'expires_at': timezone.now() + timedelta(days=1),
-                'accepted': None
-            }
-        )
+        now = timezone.now()
+        with transaction.atomic():
+            invitation, created = GroupInvitation.objects.select_for_update().get_or_create(
+                group=group,
+                invited_user=invited_user,
+                defaults={
+                    'expires_at': now + timedelta(days=1),
+                    'accepted': None,
+                },
+            )
+            if not created and invitation.accepted is None and invitation.expires_at > now:
+                return Response({"message": "Invitación enviada correctamente"})
 
-        if created:
+            if not created:
+                invitation.expires_at = now + timedelta(days=1)
+                invitation.accepted = None
+                invitation.save(update_fields=['expires_at', 'accepted'])
+
             actor_name = f"{request.user.first_name} {request.user.last_name}".strip() or request.user.email.split("@")[0]
             send_notification(
                 recipient=invited_user,
@@ -249,7 +258,8 @@ class GroupViewSet(viewsets.ModelViewSet):
                     "group_id": group.id,
                     "group_name": group.name,
                     "code": group.code
-                }
+                },
+                event_key=f'group-invitation:{invitation.pk}:{invitation.expires_at.isoformat()}',
             )
 
         return Response({"message": "Invitación enviada correctamente"})

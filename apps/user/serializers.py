@@ -1,11 +1,12 @@
 from rest_framework import serializers
 from django.contrib.auth import authenticate
 from .models import UserAccount
+from core.images import optimize_image_upload
 
 class RegisterSerializer(serializers.ModelSerializer):
     re_password = serializers.CharField(write_only=True)
     password = serializers.CharField(write_only=True)
-    photo = serializers.ImageField(use_url=True, read_only=True)
+    photo = serializers.ImageField(required=False, allow_null=True, write_only=True)
 
     class Meta:
         model = UserAccount
@@ -15,6 +16,14 @@ class RegisterSerializer(serializers.ModelSerializer):
         if attrs['password'] != attrs['re_password']:
             raise serializers.ValidationError({"password": "Las contraseñas no coinciden."})
         return attrs
+
+    def validate_email(self, email):
+        return email.strip().lower()
+
+    def validate_photo(self, photo):
+        if photo is None:
+            return None
+        return optimize_image_upload(photo)
 
     def create(self, validated_data):
         validated_data.pop('re_password')
@@ -62,7 +71,7 @@ class LoginSerializer(serializers.Serializer):
         password = data.get('password')
 
         try:
-            user_obj = UserAccount.objects.get(email=email)
+            user_obj = UserAccount.objects.get(email__iexact=email.strip())
         except UserAccount.DoesNotExist:
             raise serializers.ValidationError("Credenciales inválidas.")
 
@@ -82,3 +91,17 @@ class LoginSerializer(serializers.Serializer):
 
         data['user'] = user
         return data
+
+class ProfileUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserAccount
+        fields = ['first_name', 'last_name', 'photo']
+        extra_kwargs = {
+            'first_name': {'allow_blank': False},
+            'last_name': {'allow_blank': False},
+        }
+
+    def validate_photo(self, photo):
+        if photo is None:
+            return None
+        return optimize_image_upload(photo)

@@ -6,22 +6,23 @@ from celery.schedules import crontab
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # SECURITY
-SECRET_KEY = 'django-insecure-w(5)$qh1yfa=9ui^ca4v&n*g!qh=%i=r61qiii*win+!u!=4j*'  # Cambia en producción
-DEBUG = True
+DEBUG = os.environ.get("DJANGO_DEBUG", "true").lower() == "true"
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'local-development-only-change-me')
+if not DEBUG and SECRET_KEY == 'local-development-only-change-me':
+    raise RuntimeError('DJANGO_SECRET_KEY must be set when DJANGO_DEBUG=false')
 
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 
-# CORS – Configuración más estricta y funcional en local
-CORS_ALLOW_ALL_ORIGINS = False  # ← CAMBIO: mejor desactivar para evitar riesgos
-
-
+# CORS/CSRF: Vite may be opened through either loopback hostname. Keep the
+# allow-list exact (scheme + host + port); never use a wildcard with credentials.
+CORS_ALLOW_ALL_ORIGINS = False
+_LOCAL_FRONTEND_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:3000",
+    origin.strip()
+    for origin in os.environ.get("FRONTEND_ORIGINS", _LOCAL_FRONTEND_ORIGINS).split(",")
+    if origin.strip()
 ]
-
-CSRF_TRUSTED_ORIGINS = [
-    "http://localhost:3000",
-]
+CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_HEADERS = [
     "accept",
@@ -36,18 +37,18 @@ CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 # Cookies en desarrollo local (sin HTTPS)
 SESSION_COOKIE_SAMESITE = 'Lax'          # ← AJUSTADO: 'Lax' funciona mejor en la mayoría de casos locales
-SESSION_COOKIE_SECURE = False
-CSRF_COOKIE_SAMESITE = 'Lax'
-CSRF_COOKIE_SECURE = False
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SAMESITE = os.environ.get('AUTH_COOKIE_SAMESITE', 'Lax')
+CSRF_COOKIE_SECURE = not DEBUG
 
 # Celery
-CELERY_BROKER_URL = 'redis://localhost:6379/0'
+CELERY_BROKER_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
 
 # APPS
-PROJECT_APPS = ['apps.projects', 'apps.columns', 'apps.task', 'apps.evidences', 'apps.files', 'apps.tags', 'apps.comments', 'apps.templates', 'apps.reviewTask', 'apps.project_permissions' ,'apps.groups','apps.notifications']
+PROJECT_APPS = ['apps.projects', 'apps.columns', 'apps.task', 'apps.workspace', 'apps.evidences', 'apps.files', 'apps.tags', 'apps.comments', 'apps.templates', 'apps.reviewTask', 'apps.project_permissions' ,'apps.groups','apps.notifications']
 USER_APPS = ['apps.user', 'apps.user_profile']
 DJANGO_APPS = [
     'django.contrib.admin', 'django.contrib.auth', 'django.contrib.contenttypes',
@@ -76,7 +77,7 @@ ASGI_APPLICATION = "core.asgi.application"
 CHANNEL_LAYERS = {
     "default": {
         "BACKEND": "channels_redis.core.RedisChannelLayer",
-        "CONFIG": { "hosts": [("127.0.0.1", 6379)] },
+        "CONFIG": { "hosts": [os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")] },
     },
 }
 
@@ -101,7 +102,7 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'core.wsgi.application'
 
-SITE_DOMAIN = "http://localhost:8000"
+SITE_DOMAIN = os.environ.get('SITE_DOMAIN', 'http://localhost:8000').rstrip('/')
 
 # DATABASE
 DATABASES = {
@@ -136,8 +137,10 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.AnonRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
-        'user': '100/day',
+        'user': os.environ.get('API_USER_THROTTLE_RATE', '300/min'),
         'anon': '20/day',
+        'session': '120/min',
+        'login': '10/min',
     },
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 8,
@@ -145,11 +148,11 @@ REST_FRAMEWORK = {
 
 # AUTH BACKENDS
 AUTHENTICATION_BACKENDS = (
-    # 'apps.user.auth_backends.EmailBackend',
-    'rest_framework_simplejwt.authentication.JWTAuthentication',
+    'apps.user.auth_backends.EmailBackend',
 )
 
 SIMPLE_JWT = {
+   'SIGNING_KEY': os.environ.get('JWT_SIGNING_KEY', SECRET_KEY),
    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=10),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
 
@@ -157,10 +160,10 @@ SIMPLE_JWT = {
     'AUTH_COOKIE_REFRESH': 'refresh_token',
 
     'AUTH_COOKIE_DOMAIN': None,
-    'AUTH_COOKIE_SECURE': False,
+    'AUTH_COOKIE_SECURE': not DEBUG,
     'AUTH_COOKIE_PATH': '/',
     'AUTH_COOKIE_HTTP_ONLY': True,
-    'AUTH_COOKIE_SAMESITE': 'Lax',
+    'AUTH_COOKIE_SAMESITE': os.environ.get('AUTH_COOKIE_SAMESITE', 'Lax'),
 
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,
@@ -168,15 +171,16 @@ SIMPLE_JWT = {
 
 
 # EMAIL
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
-EMAIL_HOST_USER = 'testtaskinc@gmail.com'
-EMAIL_HOST_PASSWORD = 'wvbbakteveevhows'
-DEFAULT_FROM_EMAIL = 'testtaskinc@gmail.com'
+EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend')
+EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'true').lower() == 'true'
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', 'testtaskinc@gmail.com')
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+EMAIL_TIMEOUT = 15
+DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER)
 
-FRONTEND_URL = 'http://localhost:3000'
+FRONTEND_URL = os.environ.get('FRONTEND_URL', CORS_ALLOWED_ORIGINS[0]).rstrip('/')
 
 # USER MODEL
 AUTH_USER_MODEL = "user.UserAccount"
@@ -193,7 +197,7 @@ CELERY_BEAT_SCHEDULE = {
     "check-expired-tasks": {"task": "apps.task.tasks.check_expired_tasks", "schedule": crontab(minute="*/1")},
 }
 
-X_FRAME_OPTIONS = 'ALLOWALL'
+X_FRAME_OPTIONS = 'DENY'
 
 # INTERNATIONALIZATION
 LANGUAGE_CODE = 'en-us'

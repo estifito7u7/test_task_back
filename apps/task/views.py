@@ -362,11 +362,12 @@ from apps.task.utils import notify_task_update, notify_project_reload
 
 
 def _serialize_task_for_change(task):
-    """Función auxiliar para serializar tarea de forma consistente en historial"""
+    """Create a JSON-safe snapshot with readable values for task history."""
     return {
         'id': task.id,
         'name': task.name,
         'description': task.description or "",
+        'content': task.content or "",
         'status': task.status,
         'priority': task.priority,
         'column': task.column_id,
@@ -374,17 +375,62 @@ def _serialize_task_for_change(task):
         'position': task.position,
         'start_date': task.start_date.isoformat() if task.start_date else None,
         'end_date': task.end_date.isoformat() if task.end_date else None,
+        'date_created': task.date_created.isoformat() if task.date_created else None,
+        'duration': task.duration,
+        'progress': task.progress,
+        'is_evidence': task.is_evidence,
+        'active': task.active,
+        'open': task.open,
+        'project': task.project_id,
+        'project_name': task.project.name if task.project else None,
+        'parent': {
+            'id': task.parent_id,
+            'name': task.parent.name,
+        } if task.parent else None,
         'in_charge': {
             'id': task.in_charge.id,
             'first_name': task.in_charge.first_name,
             'last_name': task.in_charge.last_name,
             'email': task.in_charge.email,
         } if task.in_charge else None,
+        'assign': list(task.assign.order_by('id').values(
+            'id', 'first_name', 'last_name', 'email',
+        )),
+        'tags': list(task.tags.order_by('id').values('id', 'name', 'color')),
+        'dependencies': list(
+            task.dependencies.order_by('id').values('id', 'name', 'status'),
+        ),
     }
 
 
 class TaskViewSet(viewsets.ModelViewSet):
     queryset = Task.objects.order_by('column_id', 'position')
+
+    def get_queryset(self):
+        from apps.projects.access import accessible_projects
+        return super().get_queryset().filter(project__in=accessible_projects(self.request.user))
+
+    @action(detail=False, methods=['get'], url_path='my-tasks')
+    def my_tasks(self, request):
+        from .serializers import MyTaskFiltersSerializer, MyTaskSerializer
+        from .selectors import assigned_tasks, filter_assigned_tasks, assigned_task_summary
+        from .pagination import MyTasksPagination
+
+        filters = MyTaskFiltersSerializer(data=request.query_params)
+        filters.is_valid(raise_exception=True)
+        now = timezone.now()
+        base = assigned_tasks(request.user)
+        summary = assigned_task_summary(base, now)
+        projects = list(base.order_by('project__name', 'project_id').values('project_id', 'project__name').distinct())
+        queryset = filter_assigned_tasks(base, filters.validated_data, now)
+        paginator = MyTasksPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = MyTaskSerializer(page, many=True, context={**self.get_serializer_context(), 'now': now})
+        response = paginator.get_paginated_response(serializer.data)
+        response.data['summary'] = summary
+        response.data['projects'] = [{'id': item['project_id'], 'name': item['project__name']} for item in projects]
+        return response
+
     
     def get_serializer_class(self):
         """
@@ -437,11 +483,16 @@ class TaskViewSet(viewsets.ModelViewSet):
             )
 
         notify_task_update(task)
+        from apps.notifications.events import notify_task_assignments
+        notify_task_assignments(task, request.user)
         notify_project_reload(task.column.project.id)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
     def update(self, request, *args, **kwargs):
         task = self.get_object()
+        previous_assignees = set(task.assign.values_list('id', flat=True))
+        if task.in_charge_id:
+            previous_assignees.add(task.in_charge_id)
         before_data = _serialize_task_for_change(task)
 
         serializer = self.get_serializer(task, data=request.data, partial=True)
@@ -476,6 +527,8 @@ class TaskViewSet(viewsets.ModelViewSet):
             )
 
         notify_task_update(task)
+        from apps.notifications.events import notify_task_assignments
+        notify_task_assignments(task, request.user, previous_assignees)
         notify_project_reload(task.column.project.id)
         return Response(TaskReadSerializer(task).data, status=status.HTTP_200_OK)
 
@@ -488,8 +541,10 @@ class TaskViewSet(viewsets.ModelViewSet):
         except (TypeError, ValueError):
             return Response({'error': 'column y position deben ser números'}, status=status.HTTP_400_BAD_REQUEST)
 
+        if not Column.objects.filter(pk=new_column_id, project_id=task.project_id).exists():
+            return Response({'error': 'La columna no pertenece a este proyecto'}, status=status.HTTP_400_BAD_REQUEST)
+
         before_data = _serialize_task_for_change(task)
-        old_column_id = task.column_id
 
         columns = Column.objects.filter(project=task.column.project).order_by('id')
         first_column = columns.first()
@@ -509,37 +564,12 @@ class TaskViewSet(viewsets.ModelViewSet):
                 )
 
         with transaction.atomic():
-            # Reordenar posiciones en la columna
-            if old_column_id == new_column_id:
-                if task.position < new_position:
-                    Task.objects.filter(
-                        column_id=new_column_id,
-                        position__gt=task.position,
-                        position__lte=new_position
-                    ).update(position=F('position') - 1)
-                elif task.position > new_position:
-                    Task.objects.filter(
-                        column_id=new_column_id,
-                        position__gte=new_position,
-                        position__lt=task.position
-                    ).update(position=F('position') + 1)
-            else:
-                Task.objects.filter(column_id=old_column_id, position__gt=task.position).update(position=F('position') - 1)
-                Task.objects.filter(column_id=new_column_id, position__gte=new_position).update(position=F('position') + 1)
-
-            task.column_id = new_column_id
-            task.position = new_position
-
-            # Actualizar estado según nueva columna
-            if first_column and first_column.id == new_column_id:
-                task.status = 'Created'
-            elif last_column and last_column.id == new_column_id:
-                task.status = 'Completed'
-            else:
-                task.status = 'In_Progress'
-
-            task.save(update_fields=['column_id', 'position', 'status'])
-
+            from .services import reposition_task
+            reposition_task(
+                task, new_column_id, new_position,
+                first_column.id if first_column else None,
+                last_column.id if last_column else None,
+            )
             after_data = _serialize_task_for_change(task)
 
             TaskChange.objects.create(
@@ -621,12 +651,13 @@ class TaskViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['patch'])
     def move_project(self, request, pk=None):
         task = self.get_object()
+        from apps.projects.access import accessible_projects
         new_column_id = request.data.get('column')
         if not new_column_id:
             return Response({'error': 'Falta el campo "column"'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            new_column = Column.objects.get(id=new_column_id)
+            new_column = Column.objects.get(id=new_column_id, project__in=accessible_projects(request.user))
         except Column.DoesNotExist:
             return Response({'error': 'Columna no encontrada'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -668,7 +699,7 @@ class TaskViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['patch'])
     def toggle_is_evidence(self, request, pk=None):
-        task = get_object_or_404(Task, pk=pk)
+        task = self.get_object()
         is_evidence = request.data.get('is_evidence')
         if is_evidence is None:
             return Response({'error': 'Campo is_evidence requerido'}, status=status.HTTP_400_BAD_REQUEST)

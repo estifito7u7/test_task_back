@@ -1,101 +1,93 @@
-# apps/notifications/utils.py → VERSIÓN FINAL 100% PERFECTA Y FUNCIONANDO
-from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
-from django.utils import timezone
+from channels.layers import get_channel_layer
+from django.db import transaction
+import logging
+
+from .models import Notification
+
+logger = logging.getLogger(__name__)
 
 
 def get_user_display_name(user):
     if not user:
         return "Sistema"
-    full_name = f"{user.first_name or ''} {user.last_name or ''}".strip()
-    if full_name:
-        return full_name
-    return user.email.split("@")[0] if user.email else f"Usuario {user.id}"
+    name = f"{user.first_name or ''} {user.last_name or ''}".strip()
+    return name or (user.email.split('@')[0] if user.email else f"Usuario {user.id}")
+
+
+def _publish_user_event(user_id, event):
+    try:
+        layer = get_channel_layer()
+        if layer:
+            async_to_sync(layer.group_send)(f"user_{user_id}", event)
+    except Exception:
+        # HTTP/domain writes remain authoritative. A reconnect reloads persisted
+        # notifications when Redis is temporarily unavailable.
+        logger.exception("No se pudo publicar un evento en tiempo real para el usuario %s", user_id)
 
 
 def send_notification(
     recipient,
     actor=None,
     verb="",
-    type="info",  # info, success, warning, member_joined, group_invitation, invitation_rejected...
+    type="info",
     target=None,
-    data=None
+    data=None,
+    event_key=None,
 ):
-    """
-    Envía notificación en tiempo real SOLO al usuario indicado
-    y la guarda en base de datos (opcional si usas modelo Notification)
-    """
-    if not recipient or not recipient.is_authenticated:
+    if (
+        not recipient
+        or not getattr(recipient, 'is_authenticated', False)
+        or not getattr(recipient, 'is_active', False)
+    ):
         return None
 
-    channel_layer = get_channel_layer()
-    if not channel_layer:
-        return None
-
-    # === DATOS DEL ACTOR ===
-    actor_data = None
-    if actor:
-        try:
-            photo_url = actor.photo.url if actor.photo and hasattr(actor.photo, 'url') else None
-        except:
-            photo_url = None
-        actor_data = {
-            "id": actor.id,
-            "name": get_user_display_name(actor),
-            "photo": photo_url
-        }
-
-    # === DATOS DEL TARGET (grupo, proyecto, etc.) ===
-    target_data = None
-    if target:
-        target_data = {
-            "id": target.id,
-            "name": getattr(target, "name", str(target)),
-            "code": getattr(target, "code", None),
-            "type": target.__class__.__name__.lower()  # "group", "project", etc.
-        }
-
-    # === TIPO DE MENSAJE PARA EL CONSUMER ===
-    message_type = "group_invitation" if type == "group_invitation" else "notification_created"
-
-    # === PAYLOAD FINAL (exactamente como lo espera tu App.tsx) ===
-    payload = {
-        "type": message_type,  # → llama a notification_created o group_invitation en el consumer
-        "notification": {
-            "verb": verb.strip(),
-            "actor": actor_data,
-            "target": target_data,
-            "type": type,
-            "data": data or {},
-            "unread": True,
-            "timestamp": timezone.now().isoformat()
-        }
+    values = {
+        'actor': actor,
+        'verb': verb.strip(),
+        'type': type,
+        'target': target,
+        'data': data or {},
     }
+    if event_key:
+        notification, created = Notification.objects.get_or_create(
+            recipient=recipient,
+            event_key=event_key,
+            defaults=values,
+        )
+    else:
+        notification = Notification.objects.create(recipient=recipient, **values)
+        created = True
 
-    # ENVÍO PRIVADO AL USUARIO CORRECTO (¡NUNCA a todos!)
-    async_to_sync(channel_layer.group_send)(
-        f"user_{recipient.id}",
-        payload
-    )
+    if not created:
+        return notification
 
-    return payload  # opcional: útil para testing
+    from .serializers import NotificationSerializer
+    payload = NotificationSerializer(notification).data
+
+    def publish():
+        _publish_user_event(
+            recipient.pk,
+            {
+                "type": "group_invitation" if type == "group_invitation" else "notification_created",
+                "notification": payload,
+            },
+        )
+
+    transaction.on_commit(publish)
+    return notification
 
 
-# ===============================
-# BROADCAST PARA ACTUALIZAR GRUPOS
-# ===============================
+def broadcast_notification_state(user_id, payload):
+    """Publish an additive read-state event after its database commit."""
+    transaction.on_commit(lambda: _publish_user_event(
+        user_id,
+        {'type': 'notification_state_changed', 'data': payload},
+    ))
+
 
 def broadcast_ws(user_id, data):
-
-    channel_layer = get_channel_layer()
-
-    if not channel_layer:
-        return
-
-    async_to_sync(channel_layer.group_send)(
-        f"user_{user_id}",
-        {
-            "type": "ws.message",
-            "data": data
-        }
-    )
+    transaction.on_commit(lambda: _publish_user_event(
+        user_id,
+        {"type": "ws.message", "data": data},
+    ))

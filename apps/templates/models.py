@@ -48,3 +48,16 @@ class TemplateRating(models.Model):
 
     def __str__(self):
         return f'{self.user.email} rating {self.rating} for {self.template.name}'
+
+
+class TemplateImport(models.Model):
+    source = models.ForeignKey(Template, on_delete=models.CASCADE, related_name='imports')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='template_imports')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['source', 'user'],
+                name='unique_template_import_per_user',
+            ),
+        ]

@@ -42,6 +42,14 @@ class ReviewTaskUpdateSerializer(serializers.Serializer):
     project_id = serializers.IntegerField()
     good_task_ids = serializers.ListField(child=serializers.IntegerField(), required=False)
     bad_task_ids = serializers.ListField(child=serializers.IntegerField(), required=False)
+    reasons = serializers.DictField(child=serializers.CharField(allow_blank=True, max_length=2000), required=False)
+
+    def validate(self, attrs):
+        good = set(attrs.get('good_task_ids', []))
+        bad = set(attrs.get('bad_task_ids', []))
+        if good & bad:
+            raise serializers.ValidationError('Una tarea no puede aprobarse y rechazarse al mismo tiempo.')
+        return attrs
 
 
 

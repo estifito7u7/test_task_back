@@ -1,16 +1,14 @@
-from rest_framework.response import Response
+from django.db import IntegrityError, transaction
+from django.db import models as dj_models
+from django.db.models import Exists, OuterRef
 from rest_framework import viewsets, status, serializers
 from rest_framework.decorators import action
-from django.db import models as dj_models
-from .models import Template, TemplateRating
-from .serializers import TemplateSerializer, TemplateRatingSerializer
-from rest_framework import viewsets, status
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from django.db import models as dj_models
-from .models import Template, TemplateRating
-from .serializers import TemplateSerializer
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
+from rest_framework.response import Response
+
+from .models import Template, TemplateImport, TemplateRating
+from .serializers import TemplateSerializer, TemplateRatingSerializer
 
 class TemplateViewSet(viewsets.ModelViewSet):
     serializer_class = TemplateSerializer
@@ -21,7 +19,13 @@ class TemplateViewSet(viewsets.ModelViewSet):
             user_id = self.request.query_params.get('user_id')
             published = self.request.query_params.get('published')
             search = self.request.query_params.get('search')  # <-- parámetro search
-            qs = Template.objects.all()
+            qs = Template.objects.select_related('user')
+            if user:
+                qs = qs.annotate(
+                    has_imported=Exists(
+                        TemplateImport.objects.filter(source_id=OuterRef('pk'), user=user)
+                    )
+                )
 
             # Filtrar por templates publicados o no
             if published is not None:
@@ -63,6 +67,13 @@ class TemplateViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def rate(self, request, pk=None):
         template = self.get_object()
+        if not template.published:
+            return Response({'detail': 'Solo puedes calificar templates publicados.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not TemplateImport.objects.filter(source=template, user=request.user).exists():
+            return Response(
+                {'detail': 'Debes importar el template antes de calificarlo.', 'code': 'template_not_imported'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         rating_value = request.data.get('rating')
         try:
             rating_value = float(rating_value)
@@ -81,35 +92,45 @@ class TemplateViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def import_template(self, request, pk=None):
-            original = self.get_object()
-            if not original.published:
-                return Response(
-                    {'detail': 'Solo puedes importar templates publicados.'},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            # Generar nombre único con contador
-            base_name = f"Importado - {original.name}"
-            new_name = base_name
-            counter = 1
-            while Template.objects.filter(name=new_name).exists():
-                new_name = f"{base_name} ({counter})"
-                counter += 1
-
-            imported = Template.objects.create(
-                name=new_name,
-                description=original.description,
-                user=request.user,
-                published=False,
-                image=original.image,
-                columns=original.columns
+        original = self.get_object()
+        if not original.published:
+            return Response(
+                {'detail': 'Solo puedes importar templates publicados.'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            return Response({
-                'status': 'Template importado correctamente',
-                'template_id': imported.id,
-                'name': imported.name
-}, status=status.HTTP_201_CREATED)
+        try:
+            with transaction.atomic():
+                TemplateImport.objects.create(source=original, user=request.user)
+
+                base_name = f"Importado - {original.name}"
+                new_name = base_name
+                counter = 1
+                while Template.objects.filter(name=new_name).exists():
+                    new_name = f"{base_name} ({counter})"
+                    counter += 1
+
+                imported = Template.objects.create(
+                    name=new_name,
+                    description=original.description,
+                    user=request.user,
+                    published=False,
+                    image=original.image,
+                    columns=original.columns,
+                )
+        except IntegrityError:
+            if not TemplateImport.objects.filter(source=original, user=request.user).exists():
+                raise
+            return Response(
+                {'detail': 'Ya importaste este template.', 'code': 'already_imported'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response({
+            'status': 'Template importado correctamente',
+            'template_id': imported.id,
+            'name': imported.name,
+        }, status=status.HTTP_201_CREATED)
     
 
     
@@ -124,6 +145,11 @@ class TemplateRatingViewSet(viewsets.ModelViewSet):
         template = Template.objects.filter(id=template_id, published=True).first()
         if not template:
             raise serializers.ValidationError('Template no publicado o no existe')
+        if not TemplateImport.objects.filter(source=template, user=request.user).exists():
+            return Response(
+                {'detail': 'Debes importar el template antes de calificarlo.', 'code': 'template_not_imported'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         # Buscar si ya existe calificación para este usuario y template
         existing_rating = TemplateRating.objects.filter(
@@ -151,5 +177,9 @@ class TemplateRatingViewSet(viewsets.ModelViewSet):
         # Verifica que el template siga publicado
         if not serializer.instance.template.published:
             raise serializers.ValidationError('No puedes calificar un template no publicado')
+        if not TemplateImport.objects.filter(
+            source=serializer.instance.template, user=self.request.user
+        ).exists():
+            raise PermissionDenied('Debes importar el template antes de calificarlo.')
         
         serializer.save()

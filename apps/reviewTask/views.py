@@ -1,6 +1,7 @@
 # views.py
 import os
 from collections import Counter
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db.models import Count
@@ -17,7 +18,10 @@ from rest_framework.views import APIView
 
 from apps.files.models import File
 from apps.projects.models import Project
-from apps.reviewTask.models import ReviewTask, ReviewTaskHistory
+from apps.reviewTask.models import ReviewTask, ReviewTaskHistory, TaskReviewDecision
+from django.db import transaction
+from rest_framework.permissions import IsAuthenticated
+from apps.notifications.utils import send_notification
 from apps.task.models import Task, TaskChange
 
 from .pdf_report import build_project_review_pdf
@@ -27,11 +31,13 @@ from .serializers import (
     ReviewTaskUpdateSerializer,
 )
 
+COSTA_RICA_TIME_ZONE = ZoneInfo("America/Costa_Rica")
+
 
 def _format_datetime(value) -> str:
     if value is None:
         return "No definido"
-    return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
+    return timezone.localtime(value, COSTA_RICA_TIME_ZONE).strftime("%Y-%m-%d %H:%M")
 
 
 def _user_name(user) -> str:
@@ -64,7 +70,10 @@ def _change_type_label(change_type: str) -> str:
 
 
 class TaskReviewByProjectView(APIView):
+    permission_classes = [IsAuthenticated]
     def get(self, request, project_id):
+        from apps.projects.access import accessible_projects
+        get_object_or_404(accessible_projects(request.user), pk=project_id)
         # Obtén todas las tareas del proyecto
         tasks = Task.objects.filter(project_id=project_id).prefetch_related("evidences__files")
         tasks_serialized = TaskWithFilesSerializer(tasks, many=True).data
@@ -78,11 +87,22 @@ class TaskReviewByProjectView(APIView):
             good_task_ids = []
             bad_task_ids = []
 
+        decisions = {
+            decision.task_id: {
+                'status': decision.status,
+                'reason': decision.reason,
+                'reviewer': _user_name(decision.reviewer) if decision.reviewer else None,
+                'reviewed_at': decision.reviewed_at,
+            }
+            for decision in TaskReviewDecision.objects.filter(task__project_id=project_id).select_related('reviewer')
+        }
+
         return Response(
             {
                 "tasks": tasks_serialized,
                 "good_task_ids": good_task_ids,
                 "bad_task_ids": bad_task_ids,
+                "decisions": decisions,
             },
             status=status.HTTP_200_OK,
         )
@@ -90,9 +110,9 @@ class TaskReviewByProjectView(APIView):
 
 
 class ProjectFilesView(APIView):
-    permission_classes = [AllowAny]
-
     def get(self, request, project_id):
+        from apps.projects.access import accessible_projects
+        get_object_or_404(accessible_projects(request.user), pk=project_id)
         tasks = Task.objects.filter(project_id=project_id)
         files = File.objects.filter(evidence__task__in=tasks).select_related("evidence", "evidence__task")
 
@@ -285,7 +305,9 @@ class ProjectReviewReportPdfView(APIView):
         payload = {
             "project_name": project.name,
             "project_code": project.code or "Sin codigo",
-            "generated_at": timezone.localtime(timezone.now()).strftime("%Y-%m-%d %H:%M"),
+            "generated_at": timezone.localtime(
+                timezone.now(), COSTA_RICA_TIME_ZONE
+            ).strftime("%Y-%m-%d %H:%M"),
             "approval_status": "Aprobable" if is_approvable else "Pendiente",
             "summary_cards": [
                 {"label": "Tareas", "value": total_tasks, "color": "#0B3C5D"},
@@ -304,7 +326,10 @@ class ProjectReviewReportPdfView(APIView):
 
         pdf_bytes = build_project_review_pdf(payload)
         filename_base = slugify(project.name) or f"project-{project.id}"
-        filename = f"informe-evaluacion-{filename_base}-{timezone.now().strftime('%Y%m%d')}.pdf"
+        report_date = timezone.localtime(
+            timezone.now(), COSTA_RICA_TIME_ZONE
+        ).strftime("%Y%m%d")
+        filename = f"informe-evaluacion-{filename_base}-{report_date}.pdf"
 
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
@@ -313,29 +338,98 @@ class ProjectReviewReportPdfView(APIView):
 
 
 class SaveReviewTasks(APIView):
+    permission_classes = [IsAuthenticated]
     def post(self, request):
         serializer = ReviewTaskUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         project_id = serializer.validated_data["project_id"]
+        project = get_object_or_404(Project, pk=project_id)
+        if project.in_charge_id != request.user.pk:
+            return Response({'detail': 'Solo el responsable del proyecto puede revisar tareas.'}, status=status.HTTP_403_FORBIDDEN)
         good_task_ids = serializer.validated_data.get("good_task_ids", [])
         bad_task_ids = serializer.validated_data.get("bad_task_ids", [])
+        reasons = serializer.validated_data.get('reasons', {})
 
-        review_task, created = ReviewTask.objects.get_or_create(project_id=project_id)
+        valid_ids = set(Task.objects.filter(project_id=project_id, active=True).values_list('id', flat=True))
+        selected_ids = set(good_task_ids) | set(bad_task_ids)
+        if not selected_ids <= valid_ids:
+            return Response({'detail': 'La revisión contiene tareas ajenas o inactivas.'}, status=status.HTTP_400_BAD_REQUEST)
+        if Task.objects.filter(pk__in=selected_ids).exclude(status=Task.COMPLETED).exists():
+            return Response({'detail': 'Solo se pueden evaluar tareas completadas.'}, status=status.HTTP_400_BAD_REQUEST)
+        for task_id in bad_task_ids:
+            existing = TaskReviewDecision.objects.filter(task_id=task_id).first()
+            legacy_rejection = existing and existing.status == TaskReviewDecision.CHANGES_REQUESTED
+            if not legacy_rejection and not (reasons.get(str(task_id), '') or (existing.reason if existing else '')).strip():
+                return Response({'detail': f'Explica los cambios solicitados para la tarea {task_id}.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        review_task.good_tasks.set(Task.objects.filter(id__in=good_task_ids))
-        review_task.bad_tasks.set(Task.objects.filter(id__in=bad_task_ids))
+        with transaction.atomic():
+            review_task, _ = ReviewTask.objects.get_or_create(project_id=project_id)
+            review_task.good_tasks.set(good_task_ids)
+            review_task.bad_tasks.set(bad_task_ids)
+            for task_id in valid_ids:
+                desired = (TaskReviewDecision.APPROVED if task_id in good_task_ids else
+                           TaskReviewDecision.CHANGES_REQUESTED if task_id in bad_task_ids else TaskReviewDecision.IN_REVIEW)
+                decision, _ = TaskReviewDecision.objects.get_or_create(task_id=task_id)
+                if decision.status != desired or (str(task_id) in reasons and decision.reason != reasons[str(task_id)]):
+                    old_status = decision.status
+                    decision.status = desired
+                    decision.reason = (reasons.get(str(task_id), decision.reason) if desired == TaskReviewDecision.CHANGES_REQUESTED else '')
+                    decision.reviewer = request.user if desired != TaskReviewDecision.IN_REVIEW else None
+                    decision.reviewed_at = timezone.now() if desired != TaskReviewDecision.IN_REVIEW else None
+                    decision.save(update_fields=['status', 'reason', 'reviewer', 'reviewed_at'])
+                    if old_status != desired and desired != TaskReviewDecision.IN_REVIEW:
+                        task = Task.objects.get(pk=task_id)
+                        members = set(project.assign.values_list('id', flat=True)) | {project.in_charge_id}
+                        recipients = task.assign.filter(pk__in=members).exclude(pk=request.user.pk)
+                        for recipient in recipients:
+                            send_notification(recipient, request.user,
+                                              f'La tarea "{task.name}" fue aprobada' if desired == TaskReviewDecision.APPROVED else f'La tarea "{task.name}" requiere cambios',
+                                              'task_approved' if desired == TaskReviewDecision.APPROVED else 'task_changes_requested',
+                                              task, {'url': f'/projects/{project_id}', 'project_id': project_id,
+                                                     'task_id': task_id, 'message': decision.reason})
 
         return Response({"message": "Tareas guardadas correctamente"}, status=status.HTTP_200_OK)
 
 
+class ResubmitTaskReviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, task_id):
+        task = get_object_or_404(Task.objects.select_related('project'), pk=task_id, active=True, project__active=True)
+        if not task.assign.filter(pk=request.user.pk).exists() or not task.project.assign.filter(pk=request.user.pk).exists():
+            return Response({'detail': 'No estás asignado a esta tarea del proyecto.'}, status=status.HTTP_403_FORBIDDEN)
+        if task.status != Task.COMPLETED:
+            return Response({'detail': 'Completa la tarea antes de enviarla a revisión.'}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            decision = TaskReviewDecision.objects.select_for_update().filter(task=task).first()
+            if not decision or decision.status != TaskReviewDecision.CHANGES_REQUESTED:
+                return Response({'detail': 'Esta tarea no tiene cambios pendientes.'}, status=status.HTTP_400_BAD_REQUEST)
+            decision.status = TaskReviewDecision.IN_REVIEW
+            decision.reviewer = None
+            decision.reviewed_at = None
+            decision.save(update_fields=['status', 'reviewer', 'reviewed_at'])
+            review = ReviewTask.objects.filter(project=task.project).first()
+            if review:
+                review.bad_tasks.remove(task)
+            if task.project.in_charge_id != request.user.pk:
+                send_notification(task.project.in_charge, request.user,
+                                  f'La tarea "{task.name}" volvió a revisión', 'task_resubmitted', task,
+                                  {'url': f'/projects/{task.project_id}', 'project_id': task.project_id, 'task_id': task.pk})
+        return Response({'status': TaskReviewDecision.IN_REVIEW})
+
+
 class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
     serializer_class = ReviewTaskHistorySerializer
     queryset = ReviewTaskHistory.objects.all()
     lookup_field = "pk"
 
     def get_queryset(self):
         project_id = self.kwargs.get("project_id")
+        from apps.projects.access import accessible_projects
+        if not accessible_projects(self.request.user).filter(pk=project_id).exists():
+            return ReviewTaskHistory.objects.none()
         if project_id is not None:
             try:
                 review_task = ReviewTask.objects.get(project_id=project_id)
@@ -348,6 +442,10 @@ class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
         project_id = self.kwargs.get("project_id")
         if not project_id:
             return Response({"detail": "Project_id no proporcionado"}, status=status.HTTP_400_BAD_REQUEST)
+        from apps.projects.access import accessible_projects
+        project = get_object_or_404(accessible_projects(request.user), pk=project_id)
+        if project.in_charge_id != request.user.pk:
+            return Response({'detail': 'Solo el responsable puede guardar revisiones.'}, status=status.HTTP_403_FORBIDDEN)
 
         name = request.data.get("name")
         good_task_ids = request.data.get("good_task_ids", [])
@@ -360,8 +458,8 @@ class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
 
         # Crear el historial y asignar tareas buenas y malas
         history = ReviewTaskHistory.objects.create(review_task=review_task, name=name)
-        history.good_tasks.set(Task.objects.filter(id__in=good_task_ids))
-        history.bad_tasks.set(Task.objects.filter(id__in=bad_task_ids))
+        history.good_tasks.set(Task.objects.filter(project_id=project_id, id__in=good_task_ids))
+        history.bad_tasks.set(Task.objects.filter(project_id=project_id, id__in=bad_task_ids))
 
         serializer = self.get_serializer(history)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
@@ -369,17 +467,20 @@ class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
     def update(self, request, *args, **kwargs):
         pk = kwargs.get("pk")
         try:
-            history = ReviewTaskHistory.objects.get(pk=pk)
+            history = self.get_object()
         except ReviewTaskHistory.DoesNotExist:
             return Response({"detail": "Historial no encontrado"}, status=status.HTTP_404_NOT_FOUND)
+
+        if history.review_task.project.in_charge_id != request.user.pk:
+            return Response({'detail': 'Solo el responsable puede modificar revisiones.'}, status=status.HTTP_403_FORBIDDEN)
 
         name = request.data.get("name", history.name)
         good_task_ids = request.data.get("good_task_ids", [])
         bad_task_ids = request.data.get("bad_task_ids", [])
 
         history.name = name
-        history.good_tasks.set(Task.objects.filter(id__in=good_task_ids))
-        history.bad_tasks.set(Task.objects.filter(id__in=bad_task_ids))
+        history.good_tasks.set(Task.objects.filter(project_id=self.kwargs['project_id'], id__in=good_task_ids))
+        history.bad_tasks.set(Task.objects.filter(project_id=self.kwargs['project_id'], id__in=bad_task_ids))
         history.save()
 
         serializer = self.get_serializer(history)
@@ -388,9 +489,12 @@ class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         pk = kwargs.get("pk")
         try:
-            history = ReviewTaskHistory.objects.get(pk=pk)
+            history = self.get_object()
         except ReviewTaskHistory.DoesNotExist:
             return Response({"detail": "Historial no encontrado"}, status=status.HTTP_404_NOT_FOUND)
+
+        if history.review_task.project.in_charge_id != request.user.pk:
+            return Response({'detail': 'Solo el responsable puede eliminar revisiones.'}, status=status.HTTP_403_FORBIDDEN)
 
         history.delete()
         return Response({"message": "Historial eliminado"}, status=status.HTTP_204_NO_CONTENT)
@@ -401,6 +505,8 @@ class ReviewTaskHistoryViewSet(viewsets.ModelViewSet):
 
 @api_view(['GET'])
 def tasks_status_summary(request, project_id):
+    from apps.projects.access import accessible_projects
+    get_object_or_404(accessible_projects(request.user), pk=project_id)
     """
     Cuenta tareas por estado para un proyecto.
     """
@@ -415,6 +521,8 @@ def tasks_status_summary(request, project_id):
 
 @api_view(['GET'])
 def tasks_priority_summary(request, project_id):
+    from apps.projects.access import accessible_projects
+    get_object_or_404(accessible_projects(request.user), pk=project_id)
     """
     Cuenta tareas por prioridad para un proyecto.
     """
@@ -428,6 +536,8 @@ def tasks_priority_summary(request, project_id):
 
 @api_view(['GET'])
 def tasks_activity_over_time(request, project_id):
+    from apps.projects.access import accessible_projects
+    get_object_or_404(accessible_projects(request.user), pk=project_id)
     """
     Conteo de tareas creadas por día, semana o mes para un proyecto.
     Recibe query param 'interval': 'day' | 'week' | 'month' (default: 'month').

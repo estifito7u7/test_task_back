@@ -1,0 +1,59 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+.smtp-password.local
+.jwt-signing-key.local
+
+# Django and application runtime data
+db.sqlite3
+db.sqlite3-*
+media/
+staticfiles/
+logs/
+*.log
+celerybeat-schedule*
+celerybeat.pid
+
+# Local tooling and generated files
+.tmp/
+.tools/
+orca.yaml
+test_suite_analysis/
+
+# Tests, coverage, and type-check caches
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+
+# Packaging/build output
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Editor and operating-system files
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

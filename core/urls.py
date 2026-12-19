@@ -18,12 +18,15 @@ from django.contrib import admin
 from django.urls import path, include
 from django.conf.urls.static import static
 from django.conf import settings
+from core.media import protected_media
 urlpatterns = [
 
    path('auth/', include('apps.user.urls')),
     path('api/', include('apps.projects.urls')),
     path('api/', include('apps.columns.urls')),
     path('api/', include('apps.task.urls')),
+    path('api/workspace/', include('apps.workspace.urls')),
+    path('api/', include('apps.notifications.urls')),
     path('api/', include('apps.evidences.urls')),
       path('api/', include('apps.files.urls')),
     path('api/', include('apps.user.urls')),
@@ -34,4 +37,5 @@ urlpatterns = [
               path('api/', include('apps.project_permissions.urls')),
                  path('api/', include('apps.groups.urls')),
     path('admin/', admin.site.urls),
-]+ static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+    path('media/<path:path>', protected_media, name='protected-media'),
+]

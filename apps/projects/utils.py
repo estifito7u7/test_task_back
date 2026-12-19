@@ -263,13 +263,13 @@ def archive_project(project: Project) -> ArchivedProject:
                     if t.id in original_to_archived_task
                 ])
 
-        # 🔥 Eliminar el proyecto original (sin borrar carpetas gracias al disconnect)
+        # Elimina el proyecto original sin borrar los archivos asociados.
         project.delete()
 
         return archived_project
 
     finally:
-        # ✅ Reconectar el signal después del archivado
+        # Reconecta las señales de eliminación al terminar el archivado.
         post_delete.connect(delete_evidence_folder, sender=Evidence)
         post_delete.connect(delete_file_from_storage, sender=File)
 
@@ -283,7 +283,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
     if Project.objects.filter(code=new_code).exists():
         raise ProjectCodeConflictError("Ya existe un proyecto con este código.")
 
-    # ✅ Restaurar el proyecto base
+    # Restaura el proyecto antes de reconstruir sus relaciones.
     project = Project.objects.create(
         code=new_code,
         name=archived_project.name,
@@ -300,7 +300,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
     )
     project.assign.set(archived_project.assign.all())
 
-    # ✅ Restaurar tags
+    # Restaura las etiquetas del proyecto antes de las de cada tarea.
     project_tags = {}
     for archived_tag in archived_project.archived_tags.all():
         tag, _ = Tag.objects.get_or_create(
@@ -311,7 +311,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
         project_tags[(tag.name, tag.color)] = tag
         project.tags.add(tag)
 
-    # ✅ Restaurar columnas y tareas
+    # Restaura columnas y tareas antes de sus relaciones.
     archived_to_restored_tasks = {}
     archived_dependencies_map = {}
     for archived_column in archived_project.archived_columns.all():
@@ -342,7 +342,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
             )
             task.assign.set(archived_task.assign.all())
 
-            # ✅ Restaurar tags originales
+            # Restaura las etiquetas originales de la tarea.
             restored_tags = []
             for archived_tag in archived_task.original_tags.all():
                 key = (archived_tag.name, archived_tag.color)
@@ -356,7 +356,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                 archived_task.dependencies.values_list('id', flat=True)
             )
 
-            # ✅ Restaurar evidencias y archivos
+            # Restaura las evidencias y sus archivos.
             old_to_new_comments = {}
             for archived_evidence in archived_task.archived_evidences.all():
                 evidence = Evidence.objects.create(
@@ -372,7 +372,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                         user=archived_file.user,
                     )
 
-                # ✅ Restaurar comentarios
+                # Restaura comentarios antes de reconstruir la relación padre.
                 for archived_comment in archived_evidence.archived_comments.all():
                     comment = Comment.objects.create(
                         evidence=evidence,
@@ -384,14 +384,14 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                     )
                     old_to_new_comments[archived_comment.id] = comment
 
-                # ✅ Restaurar relaciones padre
+                # Restaura las relaciones entre comentarios y respuestas.
                 for archived_comment in archived_evidence.archived_comments.all():
                     if archived_comment.parent_id:
                         comment = old_to_new_comments.get(archived_comment.id)
                         comment.parent = old_to_new_comments.get(archived_comment.parent_id)
                         comment.save()
 
-                # ✅ Restaurar reacciones
+                # Restaura las reacciones de los comentarios.
                 for archived_comment in archived_evidence.archived_comments.all():
                     comment = old_to_new_comments.get(archived_comment.id)
                     for archived_reaction in archived_comment.archived_reactions.all():
@@ -420,7 +420,7 @@ def restore_project(archived_project: ArchivedProject, new_code: str = None) -> 
                     if dep_id in archived_to_restored_tasks
                 ])
 
-    # ✅ Restaurar permisos del proyecto original
+    # Restaura los permisos del proyecto.
     archived_permissions = ArchivedProjectPermission.objects.filter(archived_project=archived_project)
     for archived_permission in archived_permissions:
         ProjectPermission.objects.create(

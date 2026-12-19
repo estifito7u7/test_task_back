@@ -5,6 +5,7 @@ from datetime import timedelta
 from django.utils import timezone
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseUserManager
 from django.db import models
+from django.db.models.functions import Lower
 
 
 def user_photo_upload_path(instance, filename):
@@ -17,7 +18,7 @@ class UserAccountManager(BaseUserManager):
     def create_user(self, email, first_name, last_name, password=None, **extra_fields):
         if not email:
             raise ValueError("Email requerido")
-        email = self.normalize_email(email)
+        email = self.normalize_email(email).strip().lower()
         user = self.model(email=email, first_name=first_name, last_name=last_name, **extra_fields)
         user.set_password(password)
         user.save()
@@ -43,11 +44,17 @@ class UserAccount(AbstractBaseUser, PermissionsMixin):
     photo = models.ImageField(upload_to=user_photo_upload_path, null=True, blank=True)
     is_active = models.BooleanField(default=False)
     is_staff = models.BooleanField(default=False)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
     activation_code = models.CharField(max_length=6, null=True, blank=True)
     activation_code_expiry = models.DateTimeField(null=True, blank=True)
     auth_provider = models.CharField(max_length=20, choices=PROVIDER_CHOICES, default=PROVIDER_LOCAL)
 
     objects = UserAccountManager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(Lower('email'), name='user_email_ci_unique'),
+        ]
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['first_name', 'last_name']

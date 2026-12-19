@@ -243,7 +243,8 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from django.db.models import Q
+from django.db.models import Count, Q
+from django.utils import timezone
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from django.shortcuts import get_object_or_404
 from asgiref.sync import async_to_sync
@@ -293,16 +294,40 @@ class ProjectViewSet(viewsets.ModelViewSet):
         
         if search:
             qs = qs.filter(name__icontains=search)
+
+        now = timezone.now()
+        # Una tarea está vencida cuando su fecha de fin ya pasó y no está completada.
+        qs = qs.annotate(
+            overdue_tasks=Count(
+                'tasks',
+                filter=Q(tasks__end_date__lt=now) & ~Q(tasks__status=Task.COMPLETED),
+                distinct=True,
+            )
+        )
+
+        due = self.request.query_params.get("due", "").strip()
+        if due == 'overdue':
+            qs = qs.filter(overdue_tasks__gt=0)
+        elif due == 'upcoming':
+            qs = qs.filter(overdue_tasks=0)
             
         return qs.order_by("-id")
 
     def perform_create(self, serializer):
-        project = serializer.save()
+        project = serializer.save(in_charge=self.request.user)
+        from apps.notifications.events import notify_project_assignments
+        notify_project_assignments(project, self.request.user)
         notify_assigned_users(project)
         self._notify_project_update(project, "created")
 
     def perform_update(self, serializer):
+        project_before = serializer.instance
+        previous_ids = set(project_before.assign.values_list('id', flat=True))
+        if project_before.in_charge_id:
+            previous_ids.add(project_before.in_charge_id)
         project = serializer.save()
+        from apps.notifications.events import notify_project_assignments
+        notify_project_assignments(project, self.request.user, previous_ids)
         notify_assigned_users(project)
         self._notify_project_update(project, "updated")
 
@@ -428,6 +453,8 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         project.assign.add(*new_members)
         project.save(update_fields=['updated_at'])
+        from apps.notifications.events import notify_project_assignments
+        notify_project_assignments(project, request.user, current_assigned | {project.in_charge_id})
 
         # Notificar a los nuevos miembros (individual o general)
         notify_assigned_users(project)  # opción conservadora: notifica a todos
@@ -487,6 +514,23 @@ class ProjectViewSet(viewsets.ModelViewSet):
             "users": users_data
         }, status=201 if created else 200)
 
+    @action(detail=False, methods=['get'], url_path='invitations')
+    def get_invitations(self, request):
+        code = request.query_params.get('code', '').strip().upper()
+        if not code:
+            return Response({"detail": "El codigo es requerido."}, status=400)
+
+        project = Project.objects.filter(code=code).only('id', 'in_charge_id').first()
+        if project and project.in_charge_id != request.user.id and not project.assign.filter(pk=request.user.pk).exists():
+            return Response({"detail": "No tienes acceso a las invitaciones de este proyecto."}, status=404)
+
+        invitations = ProjectInvitation.objects.filter(code=code).select_related('user').order_by('invited_at')
+        users = [
+            {"id": invitation.user_id, "first_name": invitation.user.first_name, "last_name": invitation.user.last_name}
+            for invitation in invitations
+        ]
+        return Response({"users": users}, status=200)
+
     @action(detail=False, methods=['post'], url_path='join-by-code')
     def join_by_code(self, request):
         code = request.data.get('code', '').strip().upper()
@@ -501,6 +545,13 @@ class ProjectViewSet(viewsets.ModelViewSet):
         project.assign.add(request.user)
         project.save()
 
+        if project.in_charge_id != request.user.id:
+            from apps.notifications.utils import get_user_display_name, send_notification
+            send_notification(project.in_charge, request.user,
+                              f'{get_user_display_name(request.user)} se unió a tu proyecto "{project.name}"',
+                              'project_member_joined', project,
+                              {'url': f'/projects/{project.pk}', 'project_id': project.pk})
+
         notify_assigned_users(project)
         self._notify_project_update(project, "member_joined")
 
@@ -514,7 +565,18 @@ class ArchivedProjectViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        return ArchivedProject.objects.filter(Q(in_charge=user) | Q(assign=user)).distinct()
+        queryset = ArchivedProject.objects.filter(Q(in_charge=user) | Q(assign=user)).distinct()
+        search = self.request.query_params.get('search', '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search) | Q(description__icontains=search)
+                | Q(code__icontains=search) | Q(in_charge__first_name__icontains=search)
+                | Q(in_charge__last_name__icontains=search)
+            )
+        priority = self.request.query_params.get('priority', '')
+        if priority in (Project.HIGH, Project.MEDIUM, Project.LOW):
+            queryset = queryset.filter(priority=priority)
+        return queryset.order_by('-archived_at', '-id')
 
     @staticmethod
     def _serialize_file_location(request, file_field):

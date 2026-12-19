@@ -8,11 +8,11 @@ from apps.notifications.utils import get_user_display_name  # ¡Importa tu funci
 class NotificationSerializer(serializers.ModelSerializer):
     actor = serializers.SerializerMethodField()
     target = serializers.SerializerMethodField()
-    timestamp = serializers.DateTimeField(format="%Y-%m-%dT%H:%M:%S.%fZ", read_only=True)
+    timestamp = serializers.DateTimeField(source='created_at', read_only=True)
 
     class Meta:
         model = Notification
-        fields = ['id', 'actor', 'verb', 'type', 'target', 'timestamp', 'unread']
+        fields = ['id', 'actor', 'verb', 'type', 'target', 'data', 'timestamp', 'unread']
 
     def get_actor(self, obj):
         if not obj.actor:

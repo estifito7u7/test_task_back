@@ -1,7 +1,3 @@
-import base64
-import binascii
-import uuid
-from django.core.files.base import ContentFile
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from apps.columns.models import Column
@@ -12,6 +8,7 @@ from apps.templates.models import Template
 from .models import ArchivedProject, Project, ProjectInvitation
 from apps.project_permissions.models import ProjectPermission
 from django.utils.timezone import now
+from core.images import decode_base64_image, optimize_image_upload
 User = get_user_model()
 
 
@@ -42,6 +39,9 @@ class ProjectSerializer(serializers.ModelSerializer):
     # Para lectura
     permissions = serializers.SerializerMethodField()
 
+    # Tareas cuya fecha de fin ya pasó y que no están completadas.
+    overdue_tasks = serializers.IntegerField(read_only=True)
+
     # Para escritura
     class PermissionInputSerializer(serializers.Serializer):
         user = serializers.IntegerField()
@@ -63,14 +63,14 @@ class ProjectSerializer(serializers.ModelSerializer):
         """
         photo = data.get("photo")
         if isinstance(photo, str) and photo.startswith("data:image"):
-            try:
-                format, imgstr = photo.split(";base64,")
-                ext = format.split("/")[-1]
-                file_name = f"{uuid.uuid4()}.{ext}"
-                data["photo"] = ContentFile(base64.b64decode(imgstr), name=file_name)
-            except (ValueError, TypeError, binascii.Error):
-                raise serializers.ValidationError({"photo": "Imagen en base64 inválida."})
+            data = data.copy()
+            data["photo"] = decode_base64_image(photo)
         return super().to_internal_value(data)
+
+    def validate_photo(self, photo):
+        if photo is None:
+            return None
+        return optimize_image_upload(photo)
 
     def get_permissions(self, obj):
         grouped = {}
@@ -127,17 +127,6 @@ class ProjectSerializer(serializers.ModelSerializer):
         return project
 
     def update(self, instance, validated_data):
-        # ✅ Convertir imagen base64 si viene así
-        photo = validated_data.get("photo")
-        if isinstance(photo, str) and photo.startswith("data:image"):
-            try:
-                format, imgstr = photo.split(";base64,")
-                ext = format.split("/")[-1]
-                file_name = f"{uuid.uuid4()}.{ext}"
-                validated_data["photo"] = ContentFile(base64.b64decode(imgstr), name=file_name)
-            except (ValueError, TypeError, binascii.Error):
-                raise serializers.ValidationError({"photo": "Imagen en base64 inválida."})
-
         tags_data = validated_data.pop('project_tags', None)
         assign_data = validated_data.pop('assign', None)
         template = validated_data.pop('template', None)

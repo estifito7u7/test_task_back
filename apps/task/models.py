@@ -1,5 +1,4 @@
 from django.db import models
-from datetime import datetime
 from django.contrib.auth import get_user_model
 from apps.columns.models import Column
 from django.utils import timezone
@@ -69,7 +68,7 @@ class Task(models.Model):
     blank=True
 )
 
-    date_created = models.DateTimeField(default=datetime.now)
+    date_created = models.DateTimeField(default=timezone.now)
     priority = models.CharField(
         max_length=6, 
         choices=PRIORITY_CHOICES, 

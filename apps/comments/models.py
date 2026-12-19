@@ -1,13 +1,20 @@
 from django.db import models
 from django.contrib.auth import get_user_model
 from apps.evidences.models import Evidence
+import os
 
 User = get_user_model()
+
+
+def comment_image_upload_path(instance, filename):
+    owner = instance.user.email if instance.user_id and instance.user.email else 'anonymous'
+    return os.path.join(owner, 'comments', str(instance.evidence_id), filename)
 
 class Comment(models.Model):
     evidence = models.ForeignKey(Evidence, on_delete=models.CASCADE, related_name='comments')
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='comments')
-    text = models.TextField()
+    text = models.TextField(blank=True)
+    image = models.ImageField(upload_to=comment_image_upload_path, null=True, blank=True)
     parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='replies')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

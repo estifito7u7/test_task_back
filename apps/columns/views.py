@@ -15,6 +15,10 @@ class ColumnViewSet(viewsets.ModelViewSet):
     )
     serializer_class = ColumnSerializer
 
+    def get_queryset(self):
+        from apps.projects.access import accessible_projects
+        return super().get_queryset().filter(project__in=accessible_projects(self.request.user))
+
     def perform_create(self, serializer):
         project_id = self.request.data.get('project')
         if project_id:

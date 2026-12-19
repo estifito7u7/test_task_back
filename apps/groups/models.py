@@ -44,4 +44,12 @@ class GroupInvitation(models.Model):
     invited_user = models.ForeignKey(UserAccount, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
-    accepted = models.BooleanField(null=True)  # None=pendiente, True=aceptó, False=rechazó    
+    accepted = models.BooleanField(null=True)  # None=pendiente, True=aceptó, False=rechazó
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['group', 'invited_user'],
+                name='uniq_group_invitation_recipient',
+            ),
+        ]

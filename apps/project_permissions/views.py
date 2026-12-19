@@ -43,7 +43,10 @@ class UserProjectPermissionsProject(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, project_id, user_id=None):
-        project = get_object_or_404(Project, id=project_id)
+        from apps.projects.access import accessible_projects
+        project = get_object_or_404(accessible_projects(request.user), id=project_id)
+        if user_id is not None and project.in_charge_id != request.user.id and user_id != request.user.id:
+            return Response({'detail': 'No autorizado.'}, status=status.HTTP_403_FORBIDDEN)
         
         user = request.user if user_id is None else get_object_or_404(User, id=user_id)
 

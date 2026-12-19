@@ -1,33 +1,35 @@
-from urllib.parse import parse_qs
 from channels.db import database_sync_to_async
 from channels.middleware import BaseMiddleware
-from channels.auth import AuthMiddlewareStack
 from django.contrib.auth.models import AnonymousUser
-from rest_framework_simplejwt.tokens import UntypedToken
-from django.contrib.auth import get_user_model
-from jwt import decode as jwt_decode
-from jwt.exceptions import InvalidTokenError
-from django.conf import settings
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.exceptions import TokenError
+from apps.user.authentication import mark_user_seen
 
-User = get_user_model()
+
+@database_sync_to_async
+def authenticate_access(raw):
+    auth = JWTAuthentication()
+    token = auth.get_validated_token(raw)
+    user = auth.get_user(token)
+    mark_user_seen(user)
+    return user, token["exp"]
+
 
 class JWTAuthMiddleware(BaseMiddleware):
     async def __call__(self, scope, receive, send):
-        query_string = scope["query_string"].decode()
-        query_params = parse_qs(query_string)
-        token = query_params.get("token")
-        if token:
+        scope = dict(scope)
+        scope["user"] = AnonymousUser()
+        scope["jwt_exp"] = 0
+        protocols = scope.get("subprotocols", [])
+        credentials = [p[7:] for p in protocols if p.startswith("bearer.")]
+        if "task.v1" in protocols and len(credentials) == 1:
             try:
-                UntypedToken(token[0])
-                decoded_data = jwt_decode(token[0], settings.SECRET_KEY, algorithms=["HS256"])
-                user = await database_sync_to_async(User.objects.get)(id=decoded_data["user_id"])
-                scope["user"] = user
-            except (InvalidTokenError, User.DoesNotExist):
-                scope["user"] = AnonymousUser()
-        else:
-            scope["user"] = AnonymousUser()
-
+                scope["user"], scope["jwt_exp"] = await authenticate_access(credentials[0])
+            except (AuthenticationFailed, TokenError, KeyError, ValueError):
+                pass
         return await super().__call__(scope, receive, send)
 
+
 def JWTAuthMiddlewareStack(inner):
-    return JWTAuthMiddleware(AuthMiddlewareStack(inner))
+    return JWTAuthMiddleware(inner)

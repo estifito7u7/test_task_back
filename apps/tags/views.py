@@ -1,6 +1,7 @@
 from rest_framework import viewsets
 from .models import Tag
 from .serializers import TagSerializer
+from apps.projects.access import accessible_projects
 
 
 class TagViewSet(viewsets.ModelViewSet):
@@ -9,6 +10,7 @@ class TagViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         project_id = self.request.query_params.get('project')
+        queryset = super().get_queryset().filter(project__in=accessible_projects(self.request.user))
         if project_id:
-            return Tag.objects.filter(project_id=project_id)
-        return Tag.objects.all()
+            queryset = queryset.filter(project_id=project_id)
+        return queryset
